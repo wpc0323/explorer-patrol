@@ -112,11 +112,11 @@ class QuadrupedSim:
     def stop(self) -> None:
         self.cmd[:] = 0.0
 
-    def _policy_step(self) -> None:
-        d, m = self.d, self.m
-        quat_wxyz = d.sensor("orientation").data
-        omega = d.sensor("angular-velocity").data
-        lin_vel = d.sensor("linear-velocity").data
+    def _obs_from(self, data, cmd, action) -> np.ndarray:
+        """Build the 48-D policy observation from any MjData (real or shadow rollout)."""
+        quat_wxyz = data.sensor("orientation").data
+        omega = data.sensor("angular-velocity").data
+        lin_vel = data.sensor("linear-velocity").data
         w, qx, qy, qz = [float(v) for v in quat_wxyz]
         # world gravity direction (0, 0, -1) expressed in the body frame
         gravity = np.array([
@@ -125,20 +125,27 @@ class QuadrupedSim:
             -(1.0 - 2.0 * (qx * qx + qy * qy)),
         ], dtype=np.float32)
 
-        qj = d.qpos[7:][self.m2t].astype(np.float32)
-        dqj = d.qvel[6:][self.m2t].astype(np.float32)
+        qj = data.qpos[7:][self.m2t].astype(np.float32)
+        dqj = data.qvel[6:][self.m2t].astype(np.float32)
 
         obs = np.zeros(self.num_obs, dtype=np.float32)
         obs[0:3] = lin_vel * self.lin_scale
         obs[3:6] = omega * self.ang_scale
         obs[6:9] = gravity
-        obs[9:12] = self.cmd * np.array([self.lin_scale, self.lin_scale, self.ang_scale], dtype=np.float32)
+        obs[9:12] = np.asarray(cmd, dtype=np.float32) * np.array(
+            [self.lin_scale, self.lin_scale, self.ang_scale], dtype=np.float32)
         obs[12:24] = qj - self.default_train
         obs[24:36] = dqj * self.dof_vel_scale
-        obs[36:48] = self.action
-        obs = np.clip(obs, -self.clip_obs, self.clip_obs)
+        obs[36:48] = action
+        return np.clip(obs, -self.clip_obs, self.clip_obs)
+
+    def _policy_output(self, obs: np.ndarray) -> np.ndarray:
         out = self.sess.run([self._out], {self._in: obs.reshape(1, self.num_obs)})[0].squeeze()
-        self.action = np.clip(out, -self.clip_actions, self.clip_actions).astype(np.float32)
+        return np.clip(out, -self.clip_actions, self.clip_actions).astype(np.float32)
+
+    def _policy_step(self) -> None:
+        obs = self._obs_from(self.d, self.cmd, self.action)
+        self.action = self._policy_output(obs)
         target_train = self.action * self.action_scale + self.default_train
         self.target_mj = target_train[self.t2m].astype(np.float64)
 

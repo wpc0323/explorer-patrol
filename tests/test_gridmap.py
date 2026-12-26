@@ -56,6 +56,29 @@ def test_astar_route_is_safe_and_connected(omap):
     assert length > math.dist((0.0, 0.0), (-2.4, -0.8)) + 0.5
 
 
+def test_astar_with_temporary_avoid_disc(omap):
+    avoid = [(1.5, 0.0, 0.78)]
+    pts = omap.astar((0.0, 0.0), (3.0, 0.0), radius=ROBOT_RADIUS, avoid=avoid)
+    assert pts is not None and len(pts) >= 2
+    for i in range(len(pts) - 1):
+        for k in range(21):
+            t = k / 20.0
+            x = pts[i][0] + (pts[i + 1][0] - pts[i][0]) * t
+            y = pts[i][1] + (pts[i + 1][1] - pts[i][1]) * t
+            assert math.hypot(x - 1.5, y - 0.0) > 0.70
+    length = sum(math.dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+    assert length > 3.05
+    # without the temporary disc the same query takes the straight shortcut
+    direct = omap.astar((0.0, 0.0), (3.0, 0.0), radius=ROBOT_RADIUS)
+    assert direct is not None and len(direct) == 2
+
+
+def test_astar_avoid_can_still_leave_obstacle_halo(omap):
+    # robot sits inside a temporary disc around an obstacle and must still find a way out
+    pts = omap.astar((0.0, 0.0), (2.0, -1.0), radius=ROBOT_RADIUS, avoid=[(0.2, 0.0, 0.78)])
+    assert pts is not None and len(pts) >= 2
+
+
 def test_astar_unreachable_when_walled_in(omap):
     # a point strictly inside the left pillar cannot be reached
     assert omap.astar((0.0, 0.0), (-2.6, -2.2), radius=ROBOT_RADIUS) is None

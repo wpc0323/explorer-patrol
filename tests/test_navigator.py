@@ -60,6 +60,35 @@ def test_obstacle_makes_robot_wait_then_resume(omap):
     assert snap["status"] == "running" and robot.stopped is False
 
 
+def test_dynamic_obstacle_triggers_detour(omap):
+    from patrol.navigator import _dist_point_polyline
+
+    nav = Navigator(omap)
+    robot = FakeRobot(0.0, 0.0, 0.0)
+    nav.request_goto_point(2.5, 0.0)
+    nav.update(robot, [], 0.02)
+    assert nav.snapshot()["status"] == "running"
+    assert nav.snapshot()["detour"] is False
+
+    # obstacle on the straight path 1.2 m ahead: outside hard-stop radius -> detour
+    obs = [{"id": 1, "x": 1.2, "y": 0.0, "age": 0.0}]
+    nav.update(robot, obs, 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "avoiding" and snap["detour"] is True
+    path = [tuple(p) for p in snap["path"]]
+    assert len(path) >= 3
+    segs = [[path[i], path[i + 1]] for i in range(len(path) - 1)]
+    min_d = min(_dist_point_polyline(1.2, 0.0, seg) for seg in segs)
+    assert min_d > 0.70
+    assert robot.stopped is False  # keeps moving along the detour
+
+    # obstacle disappears -> back to the direct route
+    nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "running" and snap["detour"] is False
+    assert len(snap["path"]) == 2
+
+
 def test_stop_and_unreachable_target(omap):
     nav = Navigator(omap)
     robot = FakeRobot(0.0, 0.0, 0.0)
@@ -122,6 +151,25 @@ def _run_until_done(robot, per, nav, max_sim=60.0):
         if snap["status"] in ("arrived", "failed", "stopped"):
             return snap
     return nav.snapshot()
+
+
+def test_sim_navigation_with_safety_guard(omap):
+    from patrol.safety import QuadrupedSafetyGuard
+
+    robot = QuadrupedSim()
+    per = DepthCameraPerception()
+    guard = QuadrupedSafetyGuard(robot, omap)
+    robot.settle(0.6)
+    nav = Navigator(omap, guard=guard)
+    nav.set_pose_from_robot(robot)
+    nav.request_goto_point(-2.4, -0.8)
+    snap = _run_until_done(robot, per, nav, max_sim=60.0)
+    assert snap["status"] == "arrived", snap["message"]
+    assert snap["last_result"]["ok"] is True
+    assert snap["guard_events"] <= 10
+    assert snap["last_result"]["safety_guard_events"] == snap["guard_events"]
+    assert robot.touching_static() is False
+    assert robot.touching_dynamic() is False
 
 
 def test_sim_navigates_around_wall_to_left_room(sim_env):

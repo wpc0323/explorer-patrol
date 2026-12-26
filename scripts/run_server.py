@@ -24,6 +24,7 @@ from patrol.gridmap import OccupancyMap  # noqa: E402
 from patrol.navigator import Navigator  # noqa: E402
 from patrol.perception import DepthCameraPerception  # noqa: E402
 from patrol.robot import QuadrupedSim  # noqa: E402
+from patrol.safety import QuadrupedSafetyGuard  # noqa: E402
 from patrol.server import PatrolRuntime, PatrolServer  # noqa: E402
 
 PERCEPTION_PERIOD = 0.08  # seconds of sim time between perception frames (12.5 Hz)
@@ -50,13 +51,15 @@ def main() -> int:
     parser.add_argument("--viewer", action="store_true", help="open a MuJoCo viewer window")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--duration", type=float, default=0.0, help="max sim seconds (0 = unlimited)")
+    parser.add_argument("--no-guard", action="store_true", help="disable the rollout safety guard")
     args = parser.parse_args()
 
     omap = OccupancyMap.load(args.map)
     session = AnnotationSession(omap, args.waypoints)
     robot = QuadrupedSim()
     perception = DepthCameraPerception()
-    nav = Navigator(omap)
+    guard = None if args.no_guard else QuadrupedSafetyGuard(robot, omap)
+    nav = Navigator(omap, guard=guard)
     robot.settle(0.6)
     nav.set_pose_from_robot(robot)
 
@@ -70,6 +73,7 @@ def main() -> int:
         print(f"[explorer-patrol] 警告: {session.load_warning}")
     print(f"[explorer-patrol] 页面   http://{ip}:{server.port}/          (本机 http://127.0.0.1:{server.port}/)")
     print(f"[explorer-patrol] 控制与标定在同一页：导航模式点地图选点前往；切到标定模式点地图加过程点。")
+    print(f"[explorer-patrol] 预测式安全防护（影子 rollout）：{'开启' if guard is not None else '关闭'}")
     print("[explorer-patrol] Ctrl+C 结束（或在页面点击退出时调用 /api/shutdown）")
     if not args.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(f"http://127.0.0.1:{server.port}/")).start()

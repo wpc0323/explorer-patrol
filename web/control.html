@@ -49,6 +49,7 @@
         <span class="k">速度</span><span class="v" id="velText">-</span>
         <span class="k">目标</span><span class="v" id="targetText">-</span>
         <span class="k">路径</span><span class="v" id="pathText">-</span>
+        <span class="k">安全防护</span><span class="v" id="guardText">0</span>
         <span class="k">最近结果</span><span class="v" id="resultText">-</span>
       </div>
       <p class="msg" id="messageText">等待指令</p>
@@ -293,6 +294,7 @@
       ? `${target.name || "自由点"}${target.label && target.label !== target.name ? "「" + target.label + "」" : ""} (${fmt(target.x)}, ${fmt(target.y)})`
       : "-";
     $("#pathText").textContent = nav.path && nav.path.length ? `${nav.path.length} 个航点` : (nav.status === "running" ? "规划中" : "-");
+    $("#guardText").textContent = `触发 ${nav.guard_events ?? 0} 次${nav.detour ? " · 动态绕行中" : ""}`;
     const lr = nav.last_result;
     $("#resultText").textContent = lr
       ? (lr.ok ? `到达 · 误差 ${fmt(lr.final_error_m)} m · 用时 ${fmt(lr.elapsed_s, 1)} s`

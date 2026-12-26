@@ -133,10 +133,8 @@ class OccupancyMap:
             return False
         return bool(self.free_mask(radius, extra)[row, col])
 
-    def snap_to_free(self, x: float, y: float, radius: float = 0.0, extra: float = 0.0,
-                     max_dist_m: float = 0.3) -> Optional[Point]:
-        """Return the centre of the nearest safe cell within max_dist_m, else None."""
-        free = self.free_mask(radius, extra)
+    def _snap_with_mask(self, x: float, y: float, free: np.ndarray,
+                        max_dist_m: float = 0.3) -> Optional[Point]:
         r0, c0 = self.world_to_grid(x, y)
         rc = int(math.ceil(max_dist_m / self.resolution)) + 1
         best = None
@@ -152,6 +150,11 @@ class OccupancyMap:
                     best = (wx, wy)
         return best
 
+    def snap_to_free(self, x: float, y: float, radius: float = 0.0, extra: float = 0.0,
+                     max_dist_m: float = 0.3) -> Optional[Point]:
+        """Return the centre of the nearest safe cell within max_dist_m, else None."""
+        return self._snap_with_mask(x, y, self.free_mask(radius, extra), max_dist_m)
+
     def segment_free(self, a: Point, b: Point, radius: float = 0.0, extra: float = 0.0,
                      step: Optional[float] = None) -> bool:
         step = step or self.resolution * 0.5
@@ -165,11 +168,31 @@ class OccupancyMap:
 
     # ---------------- planning ----------------
     def astar(self, start: Point, goal: Point, radius: float = 0.30, extra: float = 0.0,
-              max_expansions: int = 200000) -> Optional[List[Point]]:
-        """8-connected A* on the inflated grid. Returns world points start..goal."""
-        free = self.free_mask(radius, extra)
-        s = self.snap_to_free(start[0], start[1], radius, extra, max_dist_m=0.35)
-        g = self.snap_to_free(goal[0], goal[1], radius, extra, max_dist_m=0.35)
+              max_expansions: int = 200000,
+              avoid: Sequence[Tuple[float, float, float]] = ()) -> Optional[List[Point]]:
+        """8-connected A* on the inflated grid. Returns world points start..goal.
+
+        ``avoid`` optionally lists temporary blocked discs ``(x, y, r)`` in world
+        metres (used to plan a detour around currently tracked dynamic obstacles).
+        A disc that already contains ``start`` is ignored (the robot cannot plan
+        its way out of a halo it is already inside; the navigator hard-stops in
+        that situation before asking for a detour).
+        """
+        free = self.free_mask(radius, extra).copy()
+        if avoid:
+            res = self.resolution
+            for ax, ay, ar in avoid:
+                if math.hypot(start[0] - ax, start[1] - ay) < ar - 1e-9:
+                    continue
+                r0, c0 = self.world_to_grid(ax, ay)
+                rc = int(math.ceil(ar / res)) + 1
+                for r in range(max(0, r0 - rc), min(self.height, r0 + rc + 1)):
+                    for c in range(max(0, c0 - rc), min(self.width, c0 + rc + 1)):
+                        wx, wy = self.grid_to_world(r, c)
+                        if (wx - ax) ** 2 + (wy - ay) ** 2 <= ar * ar:
+                            free[r, c] = False
+        s = self._snap_with_mask(start[0], start[1], free, max_dist_m=0.35)
+        g = self._snap_with_mask(goal[0], goal[1], free, max_dist_m=0.35)
         if s is None or g is None:
             return None
         sr, sc = self.world_to_grid(*s)
@@ -219,6 +242,8 @@ class OccupancyMap:
             cells.append(parent[cells[-1]])
         cells.reverse()
         pts = [s] + [self.grid_to_world(r, c) for r, c in cells[1:-1]] + [g]
+        if avoid:
+            return self._shortcut_mask(pts, free)
         return self.shortcut(pts, radius, extra)
 
     def shortcut(self, pts: List[Point], radius: float = 0.30, extra: float = 0.0) -> List[Point]:
@@ -230,6 +255,30 @@ class OccupancyMap:
         while i < len(pts) - 1:
             j = len(pts) - 1
             while j > i + 1 and not self.segment_free(pts[i], pts[j], radius, extra):
+                j -= 1
+            out.append(pts[j])
+            i = j
+        return out
+
+    def _segment_free_mask(self, a: Point, b: Point, free: np.ndarray) -> bool:
+        dist = math.hypot(b[0] - a[0], b[1] - a[1])
+        n = max(1, int(math.ceil(dist / (self.resolution * 0.5))))
+        for i in range(n + 1):
+            t = i / n
+            r, c = self.world_to_grid(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            if not (0 <= r < self.height and 0 <= c < self.width) or not free[r, c]:
+                return False
+        return True
+
+    def _shortcut_mask(self, pts: List[Point], free: np.ndarray) -> List[Point]:
+        """LOS compaction validated against a custom traversability mask (e.g. with avoid discs)."""
+        if len(pts) <= 2:
+            return pts
+        out = [pts[0]]
+        i = 0
+        while i < len(pts) - 1:
+            j = len(pts) - 1
+            while j > i + 1 and not self._segment_free_mask(pts[i], pts[j], free):
                 j -= 1
             out.append(pts[j])
             i = j

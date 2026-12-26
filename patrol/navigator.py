@@ -30,6 +30,22 @@ def wrap_angle(a: float) -> float:
     return (a + math.pi) % (2.0 * math.pi) - math.pi
 
 
+def _dist_point_polyline(px: float, py: float, pts: List[Tuple[float, float]]) -> float:
+    """Shortest distance from a point to a polyline."""
+    if not pts:
+        return float("inf")
+    if len(pts) == 1:
+        return math.hypot(px - pts[0][0], py - pts[0][1])
+    best = float("inf")
+    for (ax, ay), (bx, by) in zip(pts[:-1], pts[1:]):
+        abx, aby = bx - ax, by - ay
+        l2 = abx * abx + aby * aby
+        t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / l2))
+        cx, cy = ax + abx * t, ay + aby * t
+        best = min(best, math.hypot(px - cx, py - cy))
+    return best
+
+
 def speed_to_cmd(v: float) -> float:
     return max(0.0, min(MAX_FORWARD_CMD, (v + SPEED_OFFSET) / SPEED_SLOPE))
 
@@ -54,13 +70,24 @@ class Target:
 class Navigator:
     def __init__(self, omap: OccupancyMap, radius: float = ROBOT_RADIUS,
                  extra: float = PATH_PADDING, speed: float = DEFAULT_SPEED,
-                 arrive_radius: float = ARRIVE_RADIUS, obstacle_stop_dist: float = 0.85):
+                 arrive_radius: float = ARRIVE_RADIUS, obstacle_stop_dist: float = 0.85,
+                 guard=None, detour_circle_r: float = 0.78, path_block_dist: float = 0.72,
+                 detour_replan_interval: float = 0.7):
         self.omap = omap
         self.radius = radius
         self.extra = extra
         self.speed = speed
         self.arrive_radius = arrive_radius
         self.obstacle_stop_dist = obstacle_stop_dist
+        # detour planning around tracked dynamic obstacles
+        self.detour_circle_r = detour_circle_r
+        # hard stop distance for a dynamic obstacle that gets too close: inside the
+        # detour disc we cannot plan around it, so we stop and wait instead
+        self.hard_stop_dist = max(obstacle_stop_dist * 0.72, detour_circle_r)
+        self.path_block_dist = path_block_dist
+        self.detour_replan_interval = detour_replan_interval
+        # optional predictive rollout safety guard (patrol.safety.QuadrupedSafetyGuard)
+        self.guard = guard
 
         self._lock = threading.RLock()
         self._pending: Optional[Dict] = None   # {"type": "goto"|"stop", ...}
@@ -83,6 +110,21 @@ class Navigator:
         self._replans = 0
         self._progress = 0.0
         self._last_cmd = (0.0, 0.0, 0.0)
+        self._detour_active = False
+        self._detour_sig = None
+        self._last_detour_t = -1e9
+        self._guard_base = 0
+
+    def _guard_events(self) -> int:
+        if self.guard is None:
+            return 0
+        return int(self.guard.events - self._guard_base)
+
+    def _send_command(self, robot, cmd: Tuple[float, float, float]) -> None:
+        vx, vy, wz = cmd
+        if self.guard is not None:
+            vx, vy, wz = self.guard.approve(vx, vy, wz)
+        robot.set_command(vx, vy, wz)
 
     # ------------------------------------------------------------ web API side
     def request_goto_point(self, x: float, y: float) -> int:
@@ -114,6 +156,8 @@ class Navigator:
                 "path": [[round(p[0], 3), round(p[1], 3)] for p in self.path],
                 "path_index": self.path_index,
                 "last_result": self.last_result,
+                "guard_events": self._guard_events(),
+                "detour": self._detour_active,
                 "history": list(self.history[-8:]),
                 "pose": {"x": round(self.pose[0], 3), "y": round(self.pose[1], 3),
                          "yaw": round(self.pose[2], 4)},
@@ -124,11 +168,26 @@ class Navigator:
             self.pose = robot.pose()
 
     # ------------------------------------------------------------ planning
-    def plan(self, start: Tuple[float, float], goal: Tuple[float, float]) -> Optional[List[Tuple[float, float]]]:
-        path = self.omap.astar(start, goal, radius=self.radius, extra=self.extra)
+    def plan(self, start: Tuple[float, float], goal: Tuple[float, float],
+             avoid=()) -> Optional[List[Tuple[float, float]]]:
+        path = self.omap.astar(start, goal, radius=self.radius, extra=self.extra, avoid=avoid)
         if path is None and self.extra > 0:
-            path = self.omap.astar(start, goal, radius=self.radius, extra=0.0)
+            path = self.omap.astar(start, goal, radius=self.radius, extra=0.0, avoid=avoid)
         return path
+
+    def _obstacles_near_path(self, obstacles: List[dict], pose, path) -> bool:
+        """True if any tracked obstacle is closer than path_block_dist to the remaining path."""
+        pts = [(pose[0], pose[1])]
+        if path and len(path) >= 2:
+            pts += [tuple(p) for p in path[max(0, int(self.path_index)):]]
+            if len(pts) == 1:
+                pts.append(tuple(path[-1]))
+        else:
+            pts.append((self.target.x, self.target.y))
+        for ob in obstacles:
+            if _dist_point_polyline(ob["x"], ob["y"], pts) < self.path_block_dist:
+                return True
+        return False
 
     def _accept_request(self, robot) -> None:
         with self._lock:
@@ -164,6 +223,10 @@ class Navigator:
             self._mission_started = robot.sim_time
             self._waiting_obstacle = False
             self._replans = 0
+            self._detour_active = False
+            self._detour_sig = None
+            self._last_detour_t = -1e9
+            self._guard_base = self.guard.events if self.guard is not None else 0
 
     def _target_text(self, t: Target) -> str:
         if t.label and t.label != t.name:
@@ -188,6 +251,8 @@ class Navigator:
             self.message = message
             self._mission_active = False
             self._waiting_obstacle = False
+            self._detour_active = False
+            self._detour_sig = None
 
     # ------------------------------------------------------------ sim thread tick
     def update(self, robot, obstacles: List[dict], dt: float) -> None:
@@ -213,6 +278,7 @@ class Navigator:
                     "final_error_m": round(dist_goal, 3),
                     "elapsed_s": round(robot.sim_time - self._mission_started, 1),
                     "replans": self._replans,
+                    "safety_guard_events": self._guard_events(),
                 }
                 self.last_result = result
                 self.status = "arrived"
@@ -223,13 +289,13 @@ class Navigator:
                                      "detail": f"{self._target_text(self.target)} 误差 {dist_goal:.2f} m"})
             return
 
-        # ---- dynamic obstacle guard: stop and wait ----
+        # ---- dynamic obstacle handling: detour if possible, hard-stop if too close ----
         nearest = None
         for ob in obstacles:
             d = math.hypot(ob["x"] - pose[0], ob["y"] - pose[1])
-            if d < self.obstacle_stop_dist and (nearest is None or d < nearest):
+            if nearest is None or d < nearest:
                 nearest = d
-        if nearest is not None:
+        if nearest is not None and nearest < self.hard_stop_dist:
             robot.stop()
             with self._lock:
                 if not self._waiting_obstacle:
@@ -239,11 +305,54 @@ class Navigator:
                 self.status = "avoiding"
                 self.message = f"检测到动态障碍（{nearest:.2f} m），停车等待"
             return
-        if self._waiting_obstacle:
-            with self._lock:
-                self._waiting_obstacle = False
-                self.status = "running"
-                self.message = f"障碍已离开，继续前往 {self._target_text(self.target)}"
+
+        if obstacles and self._obstacles_near_path(obstacles, pose, self.path):
+            now = robot.sim_time
+            sig = tuple(sorted((round(ob["x"], 1), round(ob["y"], 1)) for ob in obstacles))
+            need_plan = (not self._detour_active) or sig != self._detour_sig or \
+                        (now - self._last_detour_t >= self.detour_replan_interval)
+            if need_plan:
+                circles = [(ob["x"], ob["y"], self.detour_circle_r) for ob in obstacles]
+                detour = self.plan((pose[0], pose[1]), (tx, ty), avoid=circles)
+                self._last_detour_t = now
+                self._detour_sig = sig
+                if detour is not None and len(detour) >= 2:
+                    first_detour = not self._detour_active
+                    with self._lock:
+                        self.path = detour
+                        self.path_index = 0
+                        self._progress = 0.0
+                        self._detour_active = True
+                        self._waiting_obstacle = False
+                        self.status = "avoiding"
+                        self.message = f"检测到动态障碍，绕行前往 {self._target_text(self.target)}"
+                        if first_detour:
+                            self.history.append({"time": time.strftime("%H:%M:%S"), "event": "detour",
+                                                 "detail": f"动态障碍挡路，重新规划绕行路径（{len(detour)} 航点）"})
+                else:
+                    robot.stop()
+                    with self._lock:
+                        if self._detour_active or not self._waiting_obstacle:
+                            self.history.append({"time": time.strftime("%H:%M:%S"), "event": "wait_obstacle",
+                                                 "detail": "动态障碍阻挡且无法绕行，停车等待"})
+                        self._detour_active = False
+                        self._waiting_obstacle = True
+                        self.status = "avoiding"
+                        self.message = "动态障碍阻挡且无法绕行，停车等待"
+                    return
+        else:
+            if self._detour_active or self._waiting_obstacle:
+                # obstacle no longer interferes: go back to the direct route
+                path = self.plan((pose[0], pose[1]), (tx, ty))
+                with self._lock:
+                    self._detour_active = False
+                    self._waiting_obstacle = False
+                    if path is not None and len(path) >= 2:
+                        self.path = path
+                        self.path_index = 0
+                        self._progress = 0.0
+                    self.status = "running"
+                    self.message = f"障碍已离开，继续前往 {self._target_text(self.target)}"
 
         # ---- static clearance guard ----
         clearance = self.omap.clearance_at(pose[0], pose[1])
@@ -257,6 +366,8 @@ class Navigator:
                         self.path_index = 0
                         self._progress = 0.0
                         self._replans += 1
+                        self._detour_active = False
+                        self._detour_sig = None
                         self.status = "running"
                         self.message = f"偏离安全区，重新规划（第 {self._replans} 次）"
                     return
@@ -323,7 +434,7 @@ class Navigator:
             wz = 0.0 if abs(err) < TURN_DRIVE_ERR else math.copysign(STEER_CMD, err)
             cmd = (vx, 0.0, wz)
         self._last_cmd = cmd
-        robot.set_command(*cmd)
+        self._send_command(robot, cmd)
 
         # simple timeout
         if robot.sim_time - self._mission_started > 150.0:
