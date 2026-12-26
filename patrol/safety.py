@@ -29,7 +29,7 @@ from .scene import DYNAMIC_PREFIX, STATIC_PREFIX
 
 class QuadrupedSafetyGuard:
     def __init__(self, robot, omap: OccupancyMap, horizon_steps: int = 10,
-                 min_clearance: float = 0.30, min_height: float = 0.20):
+                 min_clearance: float = 0.26, min_height: float = 0.20):
         self.robot = robot
         self.omap = omap
         self.model = robot.m

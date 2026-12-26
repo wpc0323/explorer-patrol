@@ -5,7 +5,7 @@ import pytest
 import yaml
 
 from patrol.annotation import AnnotationSession
-from patrol.config import DEFAULT_WAYPOINTS_YAML
+from patrol.config import DEFAULT_WAYPOINTS_YAML, ROBOT_RADIUS
 from patrol.gridmap import make_demo_map
 from patrol.waypoints import WaypointStore
 
@@ -23,7 +23,7 @@ def test_initial_state_loads_saved_points_and_kinds(session):
     wps = payload["waypoints"]
     assert [w["name"] for w in wps] == ["W1", "W2", "W3", "W4", "W5"]
     assert wps[0]["kind"] == "start"
-    assert all(w["clearance_m"] > 0.38 for w in wps)
+    assert all(w["clearance_m"] > ROBOT_RADIUS for w in wps)
     assert len(payload["legs"]) == 5          # loop: 4 legs + closure
     assert all(l["ok"] and len(l["path"]) >= 2 and l["length_m"] > 0 for l in payload["legs"])
     assert payload["legs"][-1]["closed"] is True
@@ -34,12 +34,11 @@ def test_snap_rules(session):
     # safe click snaps to the centre of the same grid cell
     safe, err = session._snap_click(0.01, 0.01)
     assert err is None and abs(safe[0] - 0.0) <= 0.05 and abs(safe[1] - 0.0) <= 0.05
-    # click just outside the inflated zone but inside snap radius -> nearest safe cell
-    # pillar_center spans x 1.55..2.25, y 0.45..1.15; robot radius 0.38 -> inflated halo around it
-    x_edge = 1.55 - 0.40  # 0.40 m left of the pillar: inside inflation, close to the safe border
+    # click inside the inflated halo but close to its border -> nearest safe cell
+    # pillar_center spans x 1.55..2.25, y 0.45..1.15; inflation = robot radius + padding
+    x_edge = 1.55 - 0.36  # clearly inside the inflated halo, ~3 cm from the safe border
     snapped, err = session._snap_click(x_edge, 0.8)
     assert err is None
-    from patrol.config import ROBOT_RADIUS
     assert session.omap.is_free(*snapped, radius=ROBOT_RADIUS)
     assert ((snapped[0] - x_edge) ** 2 + (snapped[1] - 0.8) ** 2) ** 0.5 <= session.snap_radius + 0.051
     # clicking deep inside a wall cannot be snapped anywhere safe

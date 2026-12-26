@@ -27,11 +27,11 @@ def test_safe_command_is_accepted_without_event(guarded):
 
 def test_guard_stops_when_inside_unsafe_clearance(guarded):
     robot, omap, guard = guarded
-    # stand sideways 0.25 m from the east wall inner surface (x = 3.8): inside the
-    # guard's min clearance (0.30) -> every candidate must be rejected -> zero cmd
-    robot.reset(3.55, 0.0, math.pi / 2)
+    # stand sideways 0.22 m from the east wall inner surface (x = 3.8): inside the
+    # guard's min clearance (0.26) -> every candidate must be rejected -> zero cmd
+    robot.reset(3.58, 0.0, math.pi / 2)
     robot.settle(0.4)
-    assert omap.clearance_at(*robot.pose()[:2]) < 0.30
+    assert omap.clearance_at(*robot.pose()[:2]) < guard.min_clearance
     before = guard.events
     vx, vy, wz = guard.approve(0.62, 0.0, 0.0)
     assert guard.events == before + 1
