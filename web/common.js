@@ -142,7 +142,7 @@ class PatrolMap {
     return wx >= b.xmin && wx <= b.xmax && wy >= b.ymin && wy <= b.ymax;
   }
 
-  drawBase() {
+  drawBase(imgOverride) {
     const ctx = this.ctx, b = this.bounds;
     ctx.clearRect(0, 0, this.cw, this.ch);
     ctx.fillStyle = "#dfe5ec";
@@ -152,7 +152,7 @@ class PatrolMap {
     const mh = (b.ymax - b.ymin) * this.scale;
 
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(this.off, mx, my, mw, mh);
+    ctx.drawImage(imgOverride || this.off, mx, my, mw, mh);
 
     // 1 m grid lines + axis ticks (old annotate page style)
     ctx.save();
@@ -208,6 +208,10 @@ class PatrolMap {
 
   drawPath(points) {
     this._polyline(points, COLORS.path, 2.4, [7, 5]);
+  }
+
+  drawTrail(points) {
+    this._polyline(points, "#0891b2", 2.4, [], 0.9);
   }
 
   drawFov(fov) {

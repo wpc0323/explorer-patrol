@@ -14,6 +14,7 @@
   <div class="mode-switch" role="group" aria-label="操作模式">
     <button id="modeNav" class="active" title="点击地图选择前往目标、查看实时位姿与红点">导航模式</button>
     <button id="modeAnn" title="点击地图按顺序添加过程点（标定）">标定模式</button>
+    <button id="modeMap" title="WASD 手动遥控机械狗实时建图">建图模式</button>
   </div>
 </header>
 
@@ -58,6 +59,29 @@
       </div>
     </section>
 
+    <section class="card panel hidden" id="mapPanel">
+      <h2>手动建图 <span class="badge idle" id="mapBadge">未开始</span></h2>
+      <div class="ann-msg" id="mapMsg">W/↑ 前进 · S/↓ 后退 · A/← 左转 · D/→ 右转 · Q/E 横移 · 空格急停</div>
+      <div class="ann-summary" id="mapSummary"></div>
+      <div class="teleop-pad">
+        <button class="tele-btn" data-action="strafe_l" title="Q：左横移">↰<small>Q</small></button>
+        <button class="tele-btn" data-action="fwd" title="W / ↑：前进">▲<small>W</small></button>
+        <button class="tele-btn" data-action="strafe_r" title="E：右横移">↱<small>E</small></button>
+        <button class="tele-btn" data-action="turn_l" title="A / ←：左转">↺<small>A</small></button>
+        <button class="tele-btn stop" data-action="stop" title="空格：急停">■<small>停</small></button>
+        <button class="tele-btn" data-action="turn_r" title="D / →：右转">↻<small>D</small></button>
+        <span></span>
+        <button class="tele-btn" data-action="back" title="S / ↓：后退">▼<small>S</small></button>
+        <span></span>
+      </div>
+      <div class="ann-actions" style="margin-top:8px; align-items:center;">
+        <input class="label-input" id="mapName" value="mapped_map" maxlength="24" style="width:110px" title="保存的地图名">
+        <button class="primary small" id="btnMapSave">保存地图</button>
+        <button class="small" id="btnMapClear">清空重建</button>
+      </div>
+      <p class="hint">虚拟 360° 激光 + 占据栅格实时建图（动态行人按透明处理）。保存后用 <code>--map maps/&lt;名字&gt;.yaml</code> 重启服务，就能在这张图上标定和导航。</p>
+    </section>
+
     <section class="card panel" id="annPanel">
       <h2>标定 · 过程点与标签 <span class="badge running" id="annBadge">编辑中</span></h2>
       <div class="ann-msg" id="annMsg">正在载入…</div>
@@ -100,19 +124,40 @@
   let polling = false;
   let busyAnn = false;
   let lastState = null;
+  let mappingImage = null;
+  let mappingInfo = null;
+  let mappingReqBusy = false;
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmt = (v, n = 2) => Number(v).toFixed(n);
 
   // ------------------------------------------------------------ mode switch
-  function setMode(next, quiet) {
+  async function setMode(next, quiet) {
+    const prev = mode;
+    if (prev === next && !quiet) return;
+    if (prev === "mapping" && next !== "mapping") releaseAllTeleop();
     mode = next;
     $("#modeNav").classList.toggle("active", mode === "nav");
     $("#modeAnn").classList.toggle("active", mode === "annotate");
+    $("#modeMap").classList.toggle("active", mode === "mapping");
+    $("#mapPanel").classList.toggle("hidden", mode !== "mapping");
+    $("#annPanel").classList.toggle("hidden", mode === "mapping");
     canvas.style.cursor = "crosshair";
-    if (mode === "nav") setCandidate(null);
+    if (mode !== "nav") setCandidate(null);
+    try {
+      if (mode === "mapping") {
+        await postJSON("/api/stop", {});
+        await postJSON("/api/mode", { mode: "mapping" });
+        fetchMappingState();
+      } else {
+        await postJSON("/api/mode", { mode });
+        if (mode === "nav") poll();
+      }
+    } catch (e) { console.warn("setMode", e); }
     if (!quiet) {
-      toast(mode === "nav" ? "导航模式：点击地图选择前往目标" : "标定模式：按顺序点击地图添加过程点");
+      toast(mode === "nav" ? "导航模式：点击地图选择前往目标"
+           : mode === "annotate" ? "标定模式：按顺序点击地图添加过程点"
+           : "建图模式：WASD 手动遥控 + 实时建图");
     }
     draw();
   }
@@ -244,7 +289,7 @@
   }
 
   function onCanvasClick(ev) {
-    if (!pmap) return;
+    if (!pmap || mode === "mapping") return;
     const rect = canvas.getBoundingClientRect();
     const [wx, wy] = pmap.c2w(ev.clientX - rect.left, ev.clientY - rect.top);
     if (!pmap.inMap(wx, wy)) return;
@@ -255,6 +300,106 @@
     }
     if (hit) setCandidate({ x: hit.x, y: hit.y, waypointName: hit.name });
     else setCandidate({ x: Math.round(wx * 100) / 100, y: Math.round(wy * 100) / 100, waypointName: null });
+  }
+
+  // ------------------------------------------------------------ manual mapping + teleop
+  const TELE_CMD = {
+    fwd: [0.45, 0, 0], back: [-0.35, 0, 0],
+    strafe_l: [0, 0.40, 0], strafe_r: [0, -0.40, 0],
+    turn_l: [0, 0, 0.60], turn_r: [0, 0, -0.60],
+  };
+  const KEY_ACTIONS = {
+    w: "fwd", arrowup: "fwd", s: "back", arrowdown: "back",
+    a: "turn_l", arrowleft: "turn_l", d: "turn_r", arrowright: "turn_r",
+    q: "strafe_l", e: "strafe_r",
+  };
+  const held = new Set();
+  let teleHeartbeat = null;
+
+  function updateTeleButtons() {
+    document.querySelectorAll(".tele-btn").forEach((b) => {
+      const a = b.dataset.action;
+      b.classList.toggle("active", a !== "stop" && held.has(a));
+    });
+  }
+
+  function teleopCommand() {
+    let vx = 0, vy = 0, wz = 0;
+    for (const act of held) {
+      const c = TELE_CMD[act];
+      if (!c) continue;
+      vx += c[0]; vy += c[1]; wz += c[2];
+    }
+    return [Math.max(-0.45, Math.min(0.45, vx)),
+            Math.max(-0.40, Math.min(0.40, vy)),
+            Math.max(-0.60, Math.min(0.60, wz))];
+  }
+
+  async function sendTeleop() {
+    if (mode !== "mapping") return;
+    const [vx, vy, wz] = held.size ? teleopCommand() : [0, 0, 0];
+    try { await postJSON("/api/teleop", { vx, vy, wz }); } catch (e) { /* ignore transient */ }
+  }
+
+  function pressAction(act) {
+    if (mode !== "mapping") return;
+    if (act === "stop") { held.clear(); updateTeleButtons(); sendTeleop(); return; }
+    if (held.has(act)) return;
+    held.add(act);
+    updateTeleButtons();
+    sendTeleop();
+    if (!teleHeartbeat) {
+      teleHeartbeat = setInterval(() => { if (mode === "mapping" && held.size) sendTeleop(); }, 150);
+    }
+  }
+
+  function releaseAction(act) {
+    if (!held.has(act)) return;
+    held.delete(act);
+    updateTeleButtons();
+    sendTeleop();
+  }
+
+  function releaseAllTeleop() {
+    const had = held.size > 0;
+    held.clear();
+    updateTeleButtons();
+    if (had || mode === "mapping") sendTeleop();
+  }
+
+  function renderMappingPanel(data) {
+    const badge = $("#mapBadge");
+    badge.textContent = data.saved_to ? "已保存" : (data.scans ? "扫描中" : "未开始");
+    badge.className = "badge " + (data.saved_to ? "arrived" : data.scans ? "running" : "idle");
+    const savedName = data.saved_to ? data.saved_to.split(/[\\/]/).pop() : "";
+    $("#mapSummary").innerHTML =
+      `<span>已知覆盖 <b>${fmt(data.known_percent, 1)}%</b></span>` +
+      `<span>空闲面积 <b>${fmt(data.free_area_m2)} m²</b></span>` +
+      `<span>障碍栅格 <b>${data.occupied_cells}</b></span>` +
+      `<span>扫描帧 <b>${data.scans}</b></span>` +
+      `<span>轨迹 <b>${fmt(data.trail_length_m)} m</b></span>` +
+      (savedName ? `<span>已保存 <b>${esc(savedName)}</b></span>` : "");
+  }
+
+  async function fetchMappingState() {
+    if (mappingReqBusy) return;
+    mappingReqBusy = true;
+    try {
+      const data = await (await fetch("/api/mapping/state")).json();
+      mappingInfo = data;
+      const img = new Image();
+      img.onload = () => { mappingImage = img; if (mode === "mapping") draw(); };
+      img.src = "data:image/png;base64," + data.map_b64;
+      renderMappingPanel(data);
+    } catch (e) { /* ignore */ }
+    finally { mappingReqBusy = false; }
+  }
+
+  function mappingPollLoop() {
+    setTimeout(async () => {
+      if (mode === "mapping") await fetchMappingState();
+      mappingPollLoop();
+    }, 320);
   }
 
   // ------------------------------------------------------------ polling & drawing
@@ -307,6 +452,12 @@
 
   function draw() {
     if (!pmap) return;
+    if (mode === "mapping") {
+      pmap.drawBase(mappingImage || undefined);
+      if (mappingInfo && mappingInfo.trail && mappingInfo.trail.length) pmap.drawTrail(mappingInfo.trail);
+      if (lastState) pmap.drawRobot(lastState.pose);
+      return;
+    }
     const state = lastState;
     const nav = (state && state.nav) || {};
     const memoryS = mapMeta.camera.memory_s;
@@ -359,6 +510,35 @@
     canvas.addEventListener("click", onCanvasClick);
     $("#modeNav").addEventListener("click", () => setMode("nav"));
     $("#modeAnn").addEventListener("click", () => setMode("annotate"));
+    $("#modeMap").addEventListener("click", () => setMode("mapping"));
+    $("#btnMapSave").addEventListener("click", async () => {
+      try {
+        const r = await postJSON("/api/mapping/save", { name: $("#mapName").value });
+        toast(r.message);
+        fetchMappingState();
+      } catch (e) { toast(e.message, true); }
+    });
+    $("#btnMapClear").addEventListener("click", async () => {
+      if (!window.confirm("清空当前建图结果？")) return;
+      try {
+        const r = await postJSON("/api/mapping/clear", {});
+        mappingImage = null;
+        toast(r.message);
+        fetchMappingState();
+      } catch (e) { toast(e.message, true); }
+    });
+    document.querySelectorAll(".tele-btn").forEach((btn) => {
+      const act = btn.dataset.action;
+      btn.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        try { btn.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+        pressAction(act);
+      });
+      const up = () => { if (act !== "stop") releaseAction(act); };
+      btn.addEventListener("pointerup", up);
+      btn.addEventListener("pointercancel", up);
+      btn.addEventListener("lostpointercapture", up);
+    });
     $("#btnCancelCandidate").addEventListener("click", () => setCandidate(null));
     $("#btnGotoCandidate").addEventListener("click", async () => {
       if (!candidate) return;
@@ -381,6 +561,12 @@
 
     window.addEventListener("keydown", (e) => {
       if (e.target && ["INPUT", "TEXTAREA"].includes(e.target.tagName)) return;
+      if (mode === "mapping") {
+        const act = KEY_ACTIONS[e.key.toLowerCase()];
+        if (act) { e.preventDefault(); if (!e.repeat) pressAction(act); return; }
+        if (e.code === "Space" || e.key === " ") { e.preventDefault(); if (!e.repeat) pressAction("stop"); return; }
+        return;
+      }
       if (mode !== "annotate" || !ann) return;
       const k = e.key.toLowerCase();
       if (k === "z" || e.key === "Backspace") {
@@ -393,9 +579,16 @@
         if (!ann.saved && ann.waypoints.length >= 2) annAction("/api/annotate/save");
       }
     });
+    window.addEventListener("keyup", (e) => {
+      if (mode !== "mapping") return;
+      const act = KEY_ACTIONS[e.key.toLowerCase()];
+      if (act) releaseAction(act);
+    });
+    window.addEventListener("blur", () => { if (mode === "mapping") releaseAllTeleop(); });
     window.addEventListener("resize", () => { if (pmap) { pmap.resize(); draw(); } });
 
     setMode("nav", true);
+    mappingPollLoop();
     poll();
   }
 

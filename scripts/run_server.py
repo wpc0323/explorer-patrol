@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 from patrol.annotation import AnnotationSession  # noqa: E402
 from patrol.config import DEFAULT_MAP_YAML, DEFAULT_WAYPOINTS_YAML  # noqa: E402
 from patrol.gridmap import OccupancyMap  # noqa: E402
+from patrol.mapping import SCAN_PERIOD_S, MappingSession  # noqa: E402
 from patrol.navigator import Navigator  # noqa: E402
 from patrol.perception import DepthCameraPerception  # noqa: E402
 from patrol.robot import QuadrupedSim  # noqa: E402
@@ -60,10 +61,11 @@ def main() -> int:
     perception = DepthCameraPerception()
     guard = None if args.no_guard else QuadrupedSafetyGuard(robot, omap)
     nav = Navigator(omap, guard=guard)
+    mapping = MappingSession()
     robot.settle(0.6)
     nav.set_pose_from_robot(robot)
 
-    runtime = PatrolRuntime(omap, session, nav)
+    runtime = PatrolRuntime(omap, session, nav, mapping=mapping)
     server = PatrolServer(runtime, host=args.host, port=args.port)
     server.start()
 
@@ -72,7 +74,7 @@ def main() -> int:
     if session.load_warning:
         print(f"[explorer-patrol] 警告: {session.load_warning}")
     print(f"[explorer-patrol] 页面   http://{ip}:{server.port}/          (本机 http://127.0.0.1:{server.port}/)")
-    print(f"[explorer-patrol] 控制与标定在同一页：导航模式点地图选点前往；切到标定模式点地图加过程点。")
+    print(f"[explorer-patrol] 单页三模式：导航 / 标定 / 建图（建图模式 WASD 手动遥控 + 360° 虚拟激光实时建图）")
     print(f"[explorer-patrol] 预测式安全防护（影子 rollout）：{'开启' if guard is not None else '关闭'}")
     print("[explorer-patrol] Ctrl+C 结束（或在页面点击退出时调用 /api/shutdown）")
     if not args.no_browser:
@@ -88,6 +90,7 @@ def main() -> int:
     tracks = []
     last_sense = -1e9
     last_pub = -1e9
+    last_map_scan = -1e9
     t_wall_start = time.perf_counter()
     try:
         while runtime.running:
@@ -95,10 +98,20 @@ def main() -> int:
             for _ in range(steps_per_tick):
                 robot.update_dynamic_obstacles()
                 robot.step()
+            if runtime.active_mode == "mapping" and robot.sim_time - last_map_scan >= SCAN_PERIOD_S - 1e-9:
+                mapping.scan(robot, robot.m, robot.d)
+                last_map_scan = robot.sim_time
             if robot.sim_time - last_sense >= PERCEPTION_PERIOD - 1e-9:
                 tracks = perception.sense(robot.m, robot.d, robot, robot.sim_time)
                 last_sense = robot.sim_time
-            nav.update(robot, tracks, dt_tick)
+            tele = runtime.teleop_command() if runtime.active_mode == "mapping" else None
+            if tele is not None:
+                if guard is not None:
+                    tele = guard.approve(*tele)
+                robot.set_command(*tele)
+                nav.set_pose_from_robot(robot)
+            else:
+                nav.update(robot, tracks, dt_tick)
             if robot.sim_time - last_pub >= dt_tick - 1e-9:
                 runtime.publish(robot, tracks, perception.fov(robot))
                 last_pub = robot.sim_time

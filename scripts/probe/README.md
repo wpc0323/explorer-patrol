@@ -8,17 +8,17 @@
    - 记录固件/App 版本；翻一遍 App 有没有「建图 / 定位 / 导航 / 巡检」入口。
    - 手册第 11 页写"后续 OTA"，第 17 页规格表写"支持"，以设备实际为准。
 
-2. **网络连通**
-   - 有线：开发机（Ubuntu 22.04 虚拟机需桥接网卡或宿主机直通）设 `192.168.5.xxx/24`，`ping 192.168.5.2`。
-   - 热点：连 `Rover-*`（密码 `12345678`），`ping 192.168.1.6`（只通高层 gRPC）。
-   - 记住：**低层 DDS 必须接有线网**。
+2. **网络连通**（优先 WiFi 热点，省去有线折腾）
+   - 热点：连 `Rover-*`（密码 `12345678`），`ping 192.168.1.6` → 高层 gRPC（位姿/状态/运动指令/视频流）可用。
+   - 有线（后续取深度/MID-360 再用）：开发机设 `192.168.5.xxx/24`（虚拟机桥接），`ping 192.168.5.2`。
+   - 记住：**低层 DDS（`camera2/3` 深度流等）按官方文档只有有线网可用**；WiFi 下先做高层只读探测。
 
 3. **高层 SDK（只读）** — `probe_sdk_state.py`
    ```bash
    # Ubuntu 主机
    cd dobot_quad_sdk/high_level/python && pip install -e .
-   python probe_sdk_state.py --robot 192.168.5.2:50051
-   # 或走 WiFi 热点： --robot 192.168.1.6:50051
+   python probe_sdk_state.py --robot 192.168.1.6:50051   # WiFi 热点（优先）
+   python probe_sdk_state.py --robot 192.168.5.2:50051   # 有线
    ```
    看 `robot_type`（应为 `miniQuad`）、FSM 状态、`get_state()` 的 `pos_body/ori_body` 是否可读。
 

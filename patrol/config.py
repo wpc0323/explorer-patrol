@@ -29,3 +29,6 @@ CAM_MOUNT_XYZ = (0.33, 0.0, 0.05)   # in trunk frame
 CAM_N_RAYS = 81
 OBSTACLE_MEMORY_S = 0.8      # red dot stays visible this long after last seen
 OBSTACLE_RADIUS_EST = 0.18   # assumed obstacle radius (nearest return + radius = centre)
+
+# Manual teleop while mapping
+TELEOP_TIMEOUT_S = 0.6       # robot stops if no fresh teleop command arrives

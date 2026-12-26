@@ -9,11 +9,6 @@ from patrol.perception import DepthCameraPerception
 from patrol.robot import QuadrupedSim
 
 
-@pytest.fixture(scope="module")
-def robot():
-    return QuadrupedSim()
-
-
 def _place(robot, name, x, y):
     ob = next(o for o in DYNAMIC_OBSTACLES if o.name == name)
     body_id = robot.m.body(f"dyn_{name}").id

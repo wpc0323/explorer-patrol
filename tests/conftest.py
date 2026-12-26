@@ -16,6 +16,14 @@ def omap():
     return make_demo_map()
 
 
+@pytest.fixture(scope="session")
+def robot():
+    """One shared MuJoCo robot for the whole test session (keeps memory footprint low)."""
+    from patrol.robot import QuadrupedSim
+
+    return QuadrupedSim()
+
+
 @pytest.fixture()
 def store(omap):
     return WaypointStore.load(ROOT / "maps" / "waypoints.yaml")

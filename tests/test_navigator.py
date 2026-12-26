@@ -125,8 +125,7 @@ def test_arrival(omap):
 
 
 @pytest.fixture(scope="module")
-def sim_env(omap):
-    robot = QuadrupedSim()
+def sim_env(omap, robot):
     per = DepthCameraPerception()
     nav = Navigator(omap)
     robot.settle(0.6)
@@ -153,12 +152,12 @@ def _run_until_done(robot, per, nav, max_sim=60.0):
     return nav.snapshot()
 
 
-def test_sim_navigation_with_safety_guard(omap):
+def test_sim_navigation_with_safety_guard(omap, robot):
     from patrol.safety import QuadrupedSafetyGuard
 
-    robot = QuadrupedSim()
     per = DepthCameraPerception()
     guard = QuadrupedSafetyGuard(robot, omap)
+    robot.reset(0.0, 0.0, 0.0)
     robot.settle(0.6)
     nav = Navigator(omap, guard=guard)
     nav.set_pose_from_robot(robot)

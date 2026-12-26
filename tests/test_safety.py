@@ -8,8 +8,7 @@ from patrol.safety import QuadrupedSafetyGuard
 
 
 @pytest.fixture(scope="module")
-def guarded():
-    robot = QuadrupedSim()
+def guarded(robot):
     omap = make_demo_map()
     guard = QuadrupedSafetyGuard(robot, omap)
     return robot, omap, guard
@@ -58,9 +57,8 @@ def test_zero_command_is_safe_in_open_space(guarded):
     assert guard.events == before
 
 
-def test_candidates_ladder_is_deduplicated():
-    robot = QuadrupedSim()
-    guard = QuadrupedSafetyGuard(robot, make_demo_map())
+def test_candidates_ladder_is_deduplicated(guarded):
+    robot, omap, guard = guarded
     cands = guard.candidates(0.47, 0.0, 0.6)
     assert len({tuple(round(v, 6) for v in c) for c in cands}) == len(cands)
     assert cands[0] == pytest.approx((0.47, 0.0, 0.6), abs=1e-6)

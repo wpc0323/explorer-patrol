@@ -11,6 +11,7 @@ import yaml
 from patrol.annotation import AnnotationSession
 from patrol.config import DEFAULT_WAYPOINTS_YAML
 from patrol.gridmap import make_demo_map
+from patrol.mapping import MappingSession
 from patrol.navigator import Navigator
 from patrol.server import PatrolRuntime, PatrolServer
 
@@ -34,7 +35,7 @@ def running_server(tmp_path):
     omap = make_demo_map()
     session = AnnotationSession(omap, wp_file)
     nav = Navigator(omap)
-    runtime = PatrolRuntime(omap, session, nav)
+    runtime = PatrolRuntime(omap, session, nav, mapping=MappingSession(out_dir=tmp_path))
     server = PatrolServer(runtime, host="127.0.0.1", port=0)
     server.start()
     base = f"http://127.0.0.1:{server.port}"
@@ -184,3 +185,71 @@ def test_goto_flow_and_publish(running_server):
     st = json.loads(_get(base, "/api/state")[2])
     assert st["nav"]["status"] == "stopped"
     assert _post(base, "/api/nope", {})[0] == 404
+
+
+def test_mapping_mode_teleop_and_save(running_server):
+    base, runtime, wp_file = running_server
+    # teleop only works in mapping mode
+    s, r = _post(base, "/api/teleop", {"vx": 0.4, "vy": 0.0, "wz": 0.0})
+    assert s == 409 and r["ok"] is False
+    s, r = _post(base, "/api/mode", {"mode": "bogus"})
+    assert s == 400 and r["ok"] is False
+    s, r = _post(base, "/api/mode", {"mode": "mapping"})
+    assert s == 200 and r["ok"] is True and runtime.active_mode == "mapping"
+    st = json.loads(_get(base, "/api/state")[2])
+    assert st["mode"] == "mapping"
+
+    s, r = _post(base, "/api/teleop", {"vx": 0.45, "vy": 0.0, "wz": 0.0})
+    assert s == 200 and r["ok"] is True and r["teleop_active"] is True
+    assert runtime.teleop_command() == pytest.approx((0.45, 0.0, 0.0), abs=1e-6)
+    # watchdog: stale teleop command expires
+    assert runtime.teleop_command(now=runtime._teleop_until + 0.01) is None
+    # clamping
+    _post(base, "/api/teleop", {"vx": 5.0, "vy": -5.0, "wz": 9.0})
+    assert runtime.teleop_command() == pytest.approx((0.7, -0.7, 0.9), abs=1e-6)
+    # zero teleop clears immediately
+    _post(base, "/api/teleop", {"vx": 0.0, "vy": 0.0, "wz": 0.0})
+    assert runtime.teleop_command() is None
+    # leaving mapping mode clears teleop
+    _post(base, "/api/teleop", {"vx": 0.3, "vy": 0.0, "wz": 0.0})
+    assert runtime.teleop_command() is not None
+    s, r = _post(base, "/api/mode", {"mode": "nav"})
+    assert s == 200 and runtime.active_mode == "nav" and runtime.teleop_command() is None
+    # a navigation request also clears an active teleop
+    _post(base, "/api/mode", {"mode": "mapping"})
+    _post(base, "/api/teleop", {"vx": 0.3, "vy": 0.0, "wz": 0.0})
+    assert runtime.teleop_command() is not None
+    s, r = _post(base, "/api/goto_point", {"x": 1.0, "y": -1.0})
+    assert s == 200 and runtime.teleop_command() is None
+
+    # mapping state endpoint
+    st = json.loads(_get(base, "/api/mapping/state")[2])
+    for key in ("width", "height", "resolution", "origin", "known_percent", "free_area_m2",
+                "occupied_cells", "scans", "trail", "trail_length_m", "saved_to", "map_b64"):
+        assert key in st
+    assert st["scans"] == 0 and st["occupied_cells"] == 0
+
+    # empty map cannot be saved; bad name rejected
+    s, r = _post(base, "/api/mapping/save", {"name": "mapped_api"})
+    assert s == 400 and r["ok"] is False
+    s, r = _post(base, "/api/mapping/save", {"name": "bad name!"})
+    assert s == 400 and r["ok"] is False
+
+    # simulate a tiny scan result and save it next to the tmp waypoints
+    m = runtime.mapping
+    m.seen[10:20, 10:20] = True
+    m.log_odds[10:20, 10:20] = -1.0
+    m.log_odds[10, 10] = 2.0
+    m.scans = 3
+    st = json.loads(_get(base, "/api/mapping/state")[2])
+    assert st["scans"] == 3 and st["occupied_cells"] == 1 and st["known_percent"] > 0.0
+    s, r = _post(base, "/api/mapping/save", {"name": "mapped_api"})
+    assert s == 200 and r["ok"] is True
+    saved = wp_file.parent / "mapped_api.yaml"
+    assert saved.is_file() and (wp_file.parent / "mapped_api.pgm").is_file()
+
+    # clear resets everything
+    s, r = _post(base, "/api/mapping/clear", {})
+    assert s == 200 and r["ok"] is True
+    st = json.loads(_get(base, "/api/mapping/state")[2])
+    assert st["scans"] == 0 and st["known_percent"] == 0.0

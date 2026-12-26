@@ -13,20 +13,9 @@ DYNAMIC_PREFIX = "dyn_"
 CAM_SITE = "depth_cam"
 
 
-def build_scene_xml(
-    boxes: Sequence[Box] = STATIC_BOXES,
-    dynamic: Sequence[DynamicObstacle] = DYNAMIC_OBSTACLES,
-    out_path: Path | None = None,
-) -> Path:
-    """Insert arena geoms, mocap obstacles and the depth-camera site into the robot XML."""
-    text = DOBOT_XML.read_text(encoding="utf-8")
-
-    cam_xml = f'<site name="{CAM_SITE}" pos="{CAM_MOUNT_XYZ[0]} {CAM_MOUNT_XYZ[1]} {CAM_MOUNT_XYZ[2]}" size="0.02" rgba="0 0.9 1 0.6"/>'
-    imu_tag = '<site name="imu" pos="0 0 0"/>'
-    if imu_tag not in text:
-        raise RuntimeError("dobot_quad.xml: imu site not found; model layout changed?")
-    text = text.replace(imu_tag, imu_tag + "\n      " + cam_xml, 1)
-
+def arena_fragment(boxes: Sequence[Box] = STATIC_BOXES,
+                   dynamic: Sequence[DynamicObstacle] = DYNAMIC_OBSTACLES) -> str:
+    """XML fragment with the static arena boxes and mocap dynamic obstacles."""
     extra = ['<!-- ==== generated arena ==== -->']
     palette = ["0.55 0.58 0.65 1", "0.50 0.54 0.62 1", "0.62 0.60 0.55 1"]
     for i, b in enumerate(boxes):
@@ -45,8 +34,34 @@ def build_scene_xml(
             f'size="{ob.radius:.4f} {ob.height / 2:.4f}" rgba="0.92 0.30 0.22 1"/>'
             f'</body>'
         )
-    extra_xml = "\n    ".join(extra)
+    return "\n    ".join(extra)
 
+
+def build_arena_only_xml(out_path: Path, boxes: Sequence[Box] = STATIC_BOXES,
+                         dynamic: Sequence[DynamicObstacle] = DYNAMIC_OBSTACLES) -> Path:
+    """Lightweight MJCF with only the arena (no robot/meshes) — used by mapping unit tests."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(f"<mujoco><worldbody>\n    {arena_fragment(boxes, dynamic)}\n</worldbody></mujoco>\n",
+                   encoding="utf-8")
+    return out
+
+
+def build_scene_xml(
+    boxes: Sequence[Box] = STATIC_BOXES,
+    dynamic: Sequence[DynamicObstacle] = DYNAMIC_OBSTACLES,
+    out_path: Path | None = None,
+) -> Path:
+    """Insert arena geoms, mocap obstacles and the depth-camera site into the robot XML."""
+    text = DOBOT_XML.read_text(encoding="utf-8")
+
+    cam_xml = f'<site name="{CAM_SITE}" pos="{CAM_MOUNT_XYZ[0]} {CAM_MOUNT_XYZ[1]} {CAM_MOUNT_XYZ[2]}" size="0.02" rgba="0 0.9 1 0.6"/>'
+    imu_tag = '<site name="imu" pos="0 0 0"/>'
+    if imu_tag not in text:
+        raise RuntimeError("dobot_quad.xml: imu site not found; model layout changed?")
+    text = text.replace(imu_tag, imu_tag + "\n      " + cam_xml, 1)
+
+    extra_xml = arena_fragment(boxes, dynamic)
     if "</worldbody>" not in text:
         raise RuntimeError("dobot_quad.xml: </worldbody> not found")
     text = text.replace("</worldbody>", "    " + extra_xml + "\n  </worldbody>", 1)

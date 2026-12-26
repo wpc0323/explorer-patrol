@@ -5,6 +5,7 @@ import base64
 import json
 import mimetypes
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -19,30 +20,72 @@ from .config import (
     PATH_PADDING,
     ROBOT_RADIUS,
     SNAP_RADIUS,
+    TELEOP_TIMEOUT_S,
     TURN_THRESHOLD_DEG,
     WEB_DIR,
 )
 from .gridmap import OccupancyMap
+from .mapping import MappingSession
 from .navigator import Navigator
 from .waypoints import WaypointStore
+
+MODES = ("nav", "annotate", "mapping")
 
 
 class PatrolRuntime:
     """Shared state between the simulation loop and HTTP handlers."""
 
-    def __init__(self, omap: OccupancyMap, session: AnnotationSession, nav: Navigator):
+    def __init__(self, omap: OccupancyMap, session: AnnotationSession, nav: Navigator,
+                 mapping: MappingSession | None = None):
         self.omap = omap
         self.session = session
         # The store is rebuilt from the annotation draft after every mutation, so
         # navigation (goto_waypoint / /api/state) always sees exactly what is on screen.
         self.store = WaypointStore(session.as_waypoints(), loop=session.loop)
         self.nav = nav
+        self.mapping = mapping if mapping is not None else MappingSession()
+        self.active_mode = "nav"
+        self._teleop_cmd = None
+        self._teleop_until = 0.0
         self.lock = threading.RLock()
         self.latest: dict = {"sim_time": 0.0, "pose": {"x": 0.0, "y": 0.0, "yaw": 0.0},
                              "velocity": {"vx": 0.0, "vy": 0.0},
                              "obstacles": [], "fov": None}
         self.running = True
         self._map_payload = self._build_map_payload()
+
+    # ---------- mode / teleop (web thread writes, sim thread reads) ----------
+    def set_mode(self, mode: str) -> bool:
+        if mode not in MODES:
+            return False
+        with self.lock:
+            self.active_mode = mode
+            if mode != "mapping":
+                self.clear_teleop()
+        return True
+
+    def set_teleop(self, vx: float, vy: float, wz: float) -> None:
+        vx = max(-0.7, min(0.7, float(vx)))
+        vy = max(-0.7, min(0.7, float(vy)))
+        wz = max(-0.9, min(0.9, float(wz)))
+        with self.lock:
+            if abs(vx) < 1e-6 and abs(vy) < 1e-6 and abs(wz) < 1e-6:
+                self._teleop_cmd = None
+                self._teleop_until = 0.0
+            else:
+                self._teleop_cmd = (vx, vy, wz)
+                self._teleop_until = time.monotonic() + TELEOP_TIMEOUT_S
+
+    def clear_teleop(self) -> None:
+        self._teleop_cmd = None
+        self._teleop_until = 0.0
+
+    def teleop_command(self, now: float | None = None):
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            if self._teleop_cmd is None or now > self._teleop_until:
+                return None
+            return self._teleop_cmd
 
     # ---------- called by the simulation loop ----------
     def publish(self, robot, tracks: list, fov: dict) -> None:
@@ -92,7 +135,9 @@ class PatrolRuntime:
             base = dict(self.latest)
             waypoints = self.store.to_dict()
         nav = self.nav.snapshot()
-        return {**base, "nav": nav, "waypoints": waypoints}
+        return {**base, "nav": nav, "waypoints": waypoints,
+                "mode": self.active_mode,
+                "teleop_active": self.teleop_command() is not None}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -158,6 +203,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(rt.state_payload())
         if path == "/api/annotate/state":
             return self._send_json(rt.session.payload(message="ready"))
+        if path == "/api/mapping/state":
+            payload = rt.mapping.state()
+            payload["teleop_active"] = rt.teleop_command() is not None
+            payload["mode"] = rt.active_mode
+            return self._send_json(payload)
         return self._send_bytes(b"not found", "text/plain", 404)
 
     # ---------- POST ----------
@@ -174,6 +224,7 @@ class _Handler(BaseHTTPRequestHandler):
                 x, y = float(body["x"]), float(body["y"])
             except (KeyError, TypeError, ValueError):
                 return self._send_json({"ok": False, "error": "缺少坐标 x / y"}, 400)
+            rt.clear_teleop()
             rev = rt.nav.request_goto_point(x, y)
             return self._send_json({"ok": True, "revision": rev})
         if path == "/api/goto_waypoint":
@@ -182,11 +233,33 @@ class _Handler(BaseHTTPRequestHandler):
                 wp = rt.store.find(name)
             if wp is None:
                 return self._send_json({"ok": False, "error": f"未找到点位 {name}"}, 404)
+            rt.clear_teleop()
             rev = rt.nav.request_goto_waypoint(wp)
             return self._send_json({"ok": True, "revision": rev})
         if path == "/api/stop":
+            rt.clear_teleop()
             rev = rt.nav.request_stop()
             return self._send_json({"ok": True, "revision": rev})
+        if path == "/api/mode":
+            mode = str(body.get("mode", ""))
+            if not rt.set_mode(mode):
+                return self._send_json({"ok": False, "error": f"未知模式 {mode}"}, 400)
+            return self._send_json({"ok": True, "mode": mode})
+        if path == "/api/teleop":
+            if rt.active_mode != "mapping":
+                return self._send_json({"ok": False, "error": "请先切到建图模式"}, 409)
+            try:
+                vx, vy, wz = float(body.get("vx", 0.0)), float(body.get("vy", 0.0)), float(body.get("wz", 0.0))
+            except (TypeError, ValueError):
+                return self._send_json({"ok": False, "error": "teleop 参数无效"}, 400)
+            rt.set_teleop(vx, vy, wz)
+            return self._send_json({"ok": True, "teleop_active": rt.teleop_command() is not None})
+        if path == "/api/mapping/save":
+            payload, code = rt.mapping.save(str(body.get("name", "mapped_map")))
+            return self._send_json(payload, code)
+        if path == "/api/mapping/clear":
+            payload, code = rt.mapping.clear()
+            return self._send_json(payload, code)
         if path == "/api/shutdown":
             rt.running = False
             return self._send_json({"ok": True})
