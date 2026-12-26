@@ -1,0 +1,172 @@
+import math
+
+import pytest
+
+from patrol.config import ARRIVE_RADIUS, ROBOT_RADIUS
+from patrol.navigator import Navigator, wrap_angle
+from patrol.perception import DepthCameraPerception
+from patrol.robot import QuadrupedSim
+
+
+class FakeRobot:
+    def __init__(self, x=0.0, y=0.0, yaw=0.0):
+        self._pose = (x, y, yaw)
+        self.sim_time = 0.0
+        self.cmd = (0.0, 0.0, 0.0)
+        self.stopped = True
+
+    def pose(self):
+        return self._pose
+
+    def set_command(self, vx, vy, yaw_rate=0.0):
+        self.cmd = (vx, vy, yaw_rate)
+        self.stopped = False
+
+    def stop(self):
+        self.cmd = (0.0, 0.0, 0.0)
+        self.stopped = True
+
+
+def test_wrap_angle():
+    assert abs(wrap_angle(3 * math.pi)) == pytest.approx(math.pi)
+    assert abs(wrap_angle(-3 * math.pi)) == pytest.approx(math.pi)
+    assert wrap_angle(0.1) == pytest.approx(0.1)
+
+
+def test_goto_point_plans_and_drives(omap):
+    nav = Navigator(omap)
+    robot = FakeRobot(0.0, 0.0, 0.0)
+    nav.request_goto_point(2.0, 0.0)
+    nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "running"
+    assert snap["target"]["x"] == pytest.approx(2.0, abs=0.06)
+    assert len(snap["path"]) >= 2
+    assert robot.stopped is False and robot.cmd[0] > 0.0
+
+
+def test_obstacle_makes_robot_wait_then_resume(omap):
+    nav = Navigator(omap)
+    robot = FakeRobot(0.0, 0.0, 0.0)
+    nav.request_goto_point(2.0, 0.0)
+    nav.update(robot, [], 0.02)
+    assert nav.snapshot()["status"] == "running"
+    nav.update(robot, [{"id": 1, "x": 0.5, "y": 0.0, "age": 0.0}], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "avoiding"
+    assert robot.stopped is True and robot.cmd == (0.0, 0.0, 0.0)
+    nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "running" and robot.stopped is False
+
+
+def test_stop_and_unreachable_target(omap):
+    nav = Navigator(omap)
+    robot = FakeRobot(0.0, 0.0, 0.0)
+    # unreachable target (centre of the pillar)
+    nav.request_goto_point(1.9, 0.8)
+    nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "failed" and "不可通行" in snap["message"]
+    # start a valid mission then stop
+    nav.request_goto_point(2.0, 0.0)
+    nav.update(robot, [], 0.02)
+    assert nav.snapshot()["status"] == "running"
+    nav.request_stop()
+    nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "stopped" and robot.stopped is True
+
+
+def test_arrival(omap):
+    nav = Navigator(omap)
+    robot = FakeRobot(0.0, 0.0, 0.0)
+    nav.request_goto_point(2.0, 0.0)
+    nav.update(robot, [], 0.02)
+    nav.update(robot, [], 0.02)  # make sure planning completed
+    tx, ty = nav.snapshot()["target"]["x"], nav.snapshot()["target"]["y"]
+    robot._pose = (tx + 0.05, ty, 0.0)
+    robot.sim_time = 12.0
+    nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "arrived"
+    assert snap["last_result"]["ok"] is True
+    assert snap["last_result"]["final_error_m"] < ARRIVE_RADIUS
+    assert robot.stopped is True
+
+
+@pytest.fixture(scope="module")
+def sim_env(omap):
+    robot = QuadrupedSim()
+    per = DepthCameraPerception()
+    nav = Navigator(omap)
+    robot.settle(0.6)
+    nav.set_pose_from_robot(robot)
+    return robot, per, nav
+
+
+def _run_until_done(robot, per, nav, max_sim=60.0):
+    tracks = []
+    last_sense = -1.0
+    last_print = -1.0
+    dt = 0.02
+    while robot.sim_time < max_sim:
+        for _ in range(4):
+            robot.update_dynamic_obstacles()
+            robot.step()
+        if robot.sim_time - last_sense >= 0.08:
+            tracks = per.sense(robot.m, robot.d, robot, robot.sim_time)
+            last_sense = robot.sim_time
+        nav.update(robot, tracks, dt)
+        snap = nav.snapshot()
+        if snap["status"] in ("arrived", "failed", "stopped"):
+            return snap
+    return nav.snapshot()
+
+
+def test_sim_navigates_around_wall_to_left_room(sim_env):
+    robot, per, nav = sim_env
+    robot.reset(0.0, 0.0, 0.0)
+    robot.settle(0.5)
+    per.reset()
+    nav = Navigator(nav.omap)
+    nav.set_pose_from_robot(robot)
+    nav.request_goto_point(-2.4, -0.8)
+    snap = _run_until_done(robot, per, nav, max_sim=60.0)
+    assert snap["status"] == "arrived", snap["message"]
+    assert snap["last_result"]["ok"] is True
+    assert snap["last_result"]["final_error_m"] <= 0.25
+    assert robot.touching_static() is False
+    assert robot.touching_dynamic() is False
+
+
+def test_sim_immediate_stop(sim_env):
+    robot, per, nav = sim_env
+    robot.reset(0.0, 0.0, 0.0)
+    robot.settle(0.5)
+    per.reset()
+    nav = Navigator(omap=nav.omap)
+    nav.set_pose_from_robot(robot)
+    nav.request_goto_point(2.6, 2.8)
+    for _ in range(100):  # 2 s of sim while walking
+        for _ in range(4):
+            robot.update_dynamic_obstacles()
+            robot.step()
+        tracks = per.sense(robot.m, robot.d, robot, robot.sim_time)
+        nav.update(robot, tracks, 0.02)
+    assert nav.snapshot()["status"] in ("running", "avoiding")
+    nav.request_stop()
+    for _ in range(25):  # 0.5 s to come to a halt
+        for _ in range(4):
+            robot.update_dynamic_obstacles()
+            robot.step()
+        nav.update(robot, [], 0.02)
+    assert nav.snapshot()["status"] == "stopped"
+    p0 = robot.pose()
+    for _ in range(50):  # 1 s later it should stay put
+        for _ in range(4):
+            robot.update_dynamic_obstacles()
+            robot.step()
+        nav.update(robot, [], 0.02)
+    p1 = robot.pose()
+    assert math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 0.08

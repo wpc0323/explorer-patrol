@@ -1,0 +1,18 @@
+# venv / python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+pytest-of-*/
+*.egg-info/
+
+# runtime artefacts
+assets/dobot_quad/runtime_scene.xml
+depth_probe/
+*.log
+
+# os / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

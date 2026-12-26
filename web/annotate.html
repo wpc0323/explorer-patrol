@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Explorer 四足 · 标定页</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>Explorer 四足 · 标定页</h1>
+  <span class="pill" id="saveState">加载中…</span>
+  <span class="spacer"></span>
+  <a href="/">← 返回控制台</a>
+</header>
+
+<div class="layout">
+  <div class="card map-card">
+    <div class="map-wrap">
+      <canvas id="mapCanvas"></canvas>
+      <div class="legend">
+        <span><i style="background:#15803d"></i>起点（第 1 个点）</span>
+        <span><i style="background:#c2410c"></i>标定点</span>
+        <span><i style="background:#7c3aed"></i>当前选中</span>
+      </div>
+    </div>
+  </div>
+
+  <aside class="side">
+    <section class="card panel">
+      <h2>操作</h2>
+      <div style="display:flex; gap:8px;">
+        <button class="primary" id="btnSave" style="flex:1">保存标定</button>
+        <button id="btnReset">恢复已保存</button>
+      </div>
+      <p class="hint">在左侧地图上左键点击即可新增一个标定点：服务端会自动吸附到最近的安全格，并校验与相邻点之间的 A* 连通性（首尾闭环）。</p>
+      <div class="errors hidden" id="errorBox"></div>
+    </section>
+
+    <section class="card panel">
+      <h2>标定点 <span class="count" id="wpCount">0</span></h2>
+      <div class="list" id="wpList"><div class="empty">暂无标定点</div></div>
+    </section>
+
+    <section class="card panel">
+      <h2>连通性校验</h2>
+      <div class="seg-list" id="segList"><div class="empty">暂无路段</div></div>
+      <p class="hint" id="segHint"></p>
+    </section>
+  </aside>
+</div>
+<div class="toast" id="toast"></div>
+
+<script src="/static/common.js"></script>
+<script>
+(() => {
+  const canvas = $("#mapCanvas");
+  let pmap = null;
+  let data = { waypoints: [], validation: { ok: true, errors: [], segments: [] } };
+  let selected = null;
+
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmt = (v, n = 2) => Number(v).toFixed(n);
+
+  function applyData(payload) {
+    data.waypoints = payload.waypoints || [];
+    data.validation = payload.validation || { ok: true, errors: [], segments: [] };
+    render();
+  }
+
+  async function refresh() {
+    const res = await (await fetch("/api/annotate/data")).json();
+    applyData(res);
+    setSaveState(false);
+  }
+
+  function setSaveState(saved) {
+    const el = $("#saveState");
+    el.textContent = saved ? "已保存" : "有未保存修改";
+  }
+
+  function render() {
+    const { waypoints, validation } = data;
+    $("#wpCount").textContent = String(waypoints.length);
+
+    const list = $("#wpList");
+    if (!waypoints.length) {
+      list.innerHTML = '<div class="empty">还没有标定点，点击地图开始</div>';
+    } else {
+      list.innerHTML = "";
+      waypoints.forEach((wp, idx) => {
+        const row = document.createElement("div");
+        row.className = "item";
+        row.style.flexWrap = "wrap";
+        row.innerHTML = `<span class="dot ${wp.kind === "start" ? "start" : ""}"></span>
+          <div class="grow"><span class="name">${esc(wp.name)}</span>
+            <div class="sub">#${idx + 1} · (${fmt(wp.x)}, ${fmt(wp.y)})</div></div>
+          <button class="small" data-act="del">删除</button>
+          <div style="flex-basis:100%; display:flex; gap:6px; align-items:center;">
+            <span class="sub">标签</span>
+            <input type="text" maxlength="32" value="${esc(wp.label)}" data-act="label" placeholder="例如：客厅">
+          </div>`;
+        const input = row.querySelector('input[data-act="label"]');
+        input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") input.blur(); });
+        input.addEventListener("change", async () => {
+          try {
+            const res = await postJSON("/api/annotate/update", { name: wp.name, label: input.value });
+            applyData(res); setSaveState(false); toast(`已更新标签：${wp.name}`);
+          } catch (e) {
+            toast(e.message, true);
+            input.value = wp.label;
+          }
+        });
+        row.querySelector('button[data-act="del"]').addEventListener("click", async () => {
+          try {
+            const res = await postJSON("/api/annotate/delete", { name: wp.name });
+            applyData(res); setSaveState(false); toast(`已删除 ${wp.name}`);
+          } catch (e) { toast(e.message, true); }
+        });
+        row.addEventListener("mouseenter", () => { selected = wp.name; draw(); });
+        row.addEventListener("mouseleave", () => { selected = null; draw(); });
+        list.appendChild(row);
+      });
+    }
+
+    const errBox = $("#errorBox");
+    if (validation.errors && validation.errors.length) {
+      errBox.textContent = validation.errors.join("；");
+      errBox.classList.remove("hidden");
+    } else {
+      errBox.classList.add("hidden");
+    }
+
+    const segBox = $("#segList");
+    if (!validation.segments || !validation.segments.length) {
+      segBox.innerHTML = '<div class="empty">暂无路段</div>';
+    } else {
+      segBox.innerHTML = validation.segments.map((s) =>
+        `<div class="${s.ok ? "ok" : "bad"}">${esc(s.from)} → ${esc(s.to)} : ${s.ok ? "A* 连通 " + fmt(s.length_m) + " m" : "不可达"}${s.closed ? "（闭环）" : ""}</div>`
+      ).join("");
+    }
+    $("#segHint").textContent = validation.ok ? "全部路段 A* 连通，可以保存。" : "存在不可用路段，请调整点位。";
+    draw();
+  }
+
+  function draw() {
+    if (!pmap) return;
+    pmap.drawBase();
+    // straight guide lines between consecutive points (and closure)
+    const wps = data.waypoints;
+    if (wps.length >= 2) {
+      const pts = wps.map((w) => [w.x, w.y]);
+      pmap._polyline(pts, "rgba(37,99,235,0.55)", 1.8, [6, 4]);
+      pmap._polyline([pts[pts.length - 1], pts[0]], "rgba(21,128,61,0.5)", 1.6, [3, 5]);
+    }
+    pmap.drawWaypoints(wps, { selected });
+  }
+
+  async function addAt(px, py) {
+    const [wx, wy] = pmap.c2w(px, py);
+    const b = pmap.bounds;
+    if (wx < b.xmin || wx > b.xmax || wy < b.ymin || wy > b.ymax) return;
+    try {
+      const res = await postJSON("/api/annotate/add", { x: wx, y: wy });
+      applyData(res); setSaveState(false);
+      const added = (res.waypoints || []).find((w) => w.name === res.changed);
+      selected = added ? added.name : null;
+      toast(`已添加 ${res.changed}：${added ? "(" + fmt(added.x) + ", " + fmt(added.y) + ")" : ""}`);
+      draw();
+    } catch (e) { toast(e.message, true); }
+  }
+
+  async function init() {
+    pmap = await loadMapInto(canvas);
+    canvas.addEventListener("click", (ev) => {
+      if (!pmap) return;
+      const rect = canvas.getBoundingClientRect();
+      addAt(ev.clientX - rect.left, ev.clientY - rect.top);
+    });
+    $("#btnSave").addEventListener("click", async () => {
+      try {
+        const res = await postJSON("/api/annotate/save", {});
+        applyData(res); setSaveState(true); toast("标定已保存，控制页立即生效");
+      } catch (e) { toast(e.message, true); }
+    });
+    $("#btnReset").addEventListener("click", async () => {
+      try {
+        const res = await postJSON("/api/annotate/reset", {});
+        applyData(res); setSaveState(true); selected = null; toast("已恢复为上次保存的标定");
+      } catch (e) { toast(e.message, true); }
+    });
+    window.addEventListener("resize", () => { if (pmap) { pmap.resize(); draw(); } });
+    await refresh();
+  }
+
+  init().catch((e) => { toast("加载失败: " + e.message, true); });
+})();
+</script>
+</body>
+</html>

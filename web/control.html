@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Explorer 四足 · 控制台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>Explorer 四足 · 动态标点导航</h1>
+  <span class="pill" id="simTime">t = 0.0 s</span>
+  <span class="spacer"></span>
+  <a href="/annotate">标定页 →</a>
+</header>
+
+<div class="layout">
+  <div class="card map-card">
+    <div class="map-wrap">
+      <canvas id="mapCanvas"></canvas>
+      <div class="candidate-bar hidden" id="candidateBar">
+        <span id="candidateText"></span>
+        <button class="primary small" id="btnGotoCandidate">前往此处</button>
+        <button class="small" id="btnCancelCandidate">取消</button>
+      </div>
+      <div class="legend">
+        <span><span class="swatch-arrow"></span>机械狗</span>
+        <span><span class="swatch-fov"></span>深度相机视野</span>
+        <span><i class="swatch-red"></i>动态障碍红点</span>
+        <span><i style="background:#15803d"></i>起点</span>
+        <span><i style="background:#c2410c"></i>标定点</span>
+      </div>
+    </div>
+  </div>
+
+  <aside class="side">
+    <section class="card panel">
+      <h2>导航状态 <span class="badge idle" id="statusBadge">空闲</span></h2>
+      <div class="kv">
+        <span class="k">位置</span><span class="v" id="poseText">-</span>
+        <span class="k">速度</span><span class="v" id="velText">-</span>
+        <span class="k">目标</span><span class="v" id="targetText">-</span>
+        <span class="k">路径</span><span class="v" id="pathText">-</span>
+        <span class="k">最近结果</span><span class="v" id="resultText">-</span>
+      </div>
+      <p class="msg" id="messageText">等待指令</p>
+      <div style="margin-top:10px">
+        <button class="danger block" id="btnStop">立即停止</button>
+      </div>
+    </section>
+
+    <section class="card panel">
+      <h2>动态障碍（红点） <span class="count" id="obstacleCount">0</span></h2>
+      <div class="list" id="obstacleList"><div class="empty">视野内暂无</div></div>
+      <p class="hint">红点 = 深度相机看到的、不属于静态地图的物体；离开视野后约 <span id="memoryHint">0.8</span> s 自动消失。</p>
+    </section>
+
+    <section class="card panel">
+      <h2>标定点 <span class="count" id="waypointCount">0</span></h2>
+      <div class="list" id="waypointList"><div class="empty">暂无标定点</div></div>
+      <p class="hint">也可以在地图上任意位置左键选点，再点「前往此处」。<a href="/annotate">去标定页修改 →</a></p>
+    </section>
+
+    <section class="card panel">
+      <h2>任务日志</h2>
+      <div class="history" id="historyList"><div class="empty">暂无记录</div></div>
+    </section>
+  </aside>
+</div>
+<div class="toast" id="toast"></div>
+
+<script src="/static/common.js"></script>
+<script>
+(() => {
+  const STATUS_TEXT = { idle: "空闲", running: "导航中", avoiding: "避让等待", arrived: "已到达", failed: "失败", stopped: "已停止" };
+  const canvas = $("#mapCanvas");
+  let pmap = null;
+  let meta = null;
+  let candidate = null;   // {x, y, waypointName}
+  let polling = false;
+
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmt = (v, n = 2) => Number(v).toFixed(n);
+
+  function setCandidate(pt) {
+    candidate = pt;
+    const bar = $("#candidateBar");
+    if (!pt) { bar.classList.add("hidden"); return; }
+    const text = pt.waypointName
+      ? `前往标定点 ${esc(pt.waypointName)} (${fmt(pt.x)}, ${fmt(pt.y)})`
+      : `前往 (${fmt(pt.x)}, ${fmt(pt.y)})`;
+    $("#candidateText").innerHTML = text;
+    bar.classList.remove("hidden");
+  }
+
+  async function init() {
+    pmap = await loadMapInto(canvas);
+    meta = pmap.meta;
+    $("#memoryHint").textContent = meta.camera.memory_s.toFixed(1);
+
+    canvas.addEventListener("click", (ev) => {
+      if (!pmap) return;
+      const rect = canvas.getBoundingClientRect();
+      const [wx, wy] = pmap.c2w(ev.clientX - rect.left, ev.clientY - rect.top);
+      const b = pmap.bounds;
+      if (wx < b.xmin || wx > b.xmax || wy < b.ymin || wy > b.ymax) return;
+      let hit = null;
+      const wps = window.__lastWaypoints || [];
+      for (const wp of wps) {
+        if (Math.hypot(wp.x - wx, wp.y - wy) <= 0.30) { hit = wp; break; }
+      }
+      if (hit) setCandidate({ x: hit.x, y: hit.y, waypointName: hit.name });
+      else setCandidate({ x: Math.round(wx * 100) / 100, y: Math.round(wy * 100) / 100, waypointName: null });
+    });
+
+    $("#btnCancelCandidate").addEventListener("click", () => setCandidate(null));
+    $("#btnGotoCandidate").addEventListener("click", async () => {
+      if (!candidate) return;
+      try {
+        if (candidate.waypointName) await postJSON("/api/goto_waypoint", { name: candidate.waypointName });
+        else await postJSON("/api/goto_point", { x: candidate.x, y: candidate.y });
+        toast("已下发前往指令");
+        setCandidate(null);
+        poll();
+      } catch (e) { toast(e.message, true); }
+    });
+    $("#btnStop").addEventListener("click", async () => {
+      try { await postJSON("/api/stop", {}); toast("已发送停止指令"); setCandidate(null); poll(); }
+      catch (e) { toast(e.message, true); }
+    });
+
+    window.addEventListener("resize", () => { if (pmap) pmap.resize(); });
+    poll();
+  }
+
+  function renderObstacles(list, memoryS) {
+    const box = $("#obstacleList");
+    $("#obstacleCount").textContent = String(list.length);
+    if (!list.length) { box.innerHTML = '<div class="empty">视野内暂无</div>'; return; }
+    box.innerHTML = list.map((ob) => {
+      const alpha = Math.max(0.25, 1 - ob.age / Math.max(memoryS, 0.1));
+      return `<div class="item" style="opacity:${alpha.toFixed(2)}">
+        <span class="dot obstacle"></span>
+        <div class="grow"><span class="name">#${ob.id}</span>
+          <div class="sub">x=${fmt(ob.x)} y=${fmt(ob.y)} · ${ob.fading ? "即将消失" : "跟踪中"} · ${fmt(ob.age, 1)}s</div>
+        </div>
+      </div>`;
+    }).join("");
+  }
+
+  function renderWaypoints(list) {
+    const box = $("#waypointList");
+    $("#waypointCount").textContent = String(list.length);
+    if (!list.length) { box.innerHTML = '<div class="empty">暂无标定点</div>'; return; }
+    box.innerHTML = "";
+    for (const wp of list) {
+      const row = document.createElement("div");
+      row.className = "item";
+      row.innerHTML = `<span class="dot ${wp.kind === "start" ? "start" : ""}"></span>
+        <div class="grow"><span class="name">${esc(wp.name)}</span>
+          <div class="sub">${esc(wp.label)} · (${fmt(wp.x)}, ${fmt(wp.y)})</div></div>
+        <button class="small primary" data-name="${esc(wp.name)}">前往</button>`;
+      row.querySelector("button").addEventListener("click", async () => {
+        try { await postJSON("/api/goto_waypoint", { name: wp.name }); toast(`前往 ${wp.name}`); poll(); }
+        catch (e) { toast(e.message, true); }
+      });
+      box.appendChild(row);
+    }
+  }
+
+  function renderHistory(history) {
+    const box = $("#historyList");
+    if (!history || !history.length) { box.innerHTML = '<div class="empty">暂无记录</div>'; return; }
+    box.innerHTML = history.slice().reverse().map((h) => `<div><b>${esc(h.time)}</b> ${esc(h.detail)}</div>`).join("");
+  }
+
+  function draw(state) {
+    if (!pmap) return;
+    const nav = state.nav || {};
+    const memoryS = meta.camera.memory_s;
+    pmap.drawBase();
+    pmap.drawFov(state.fov);
+    pmap.drawPath(nav.path);
+    pmap.drawTarget(nav.target);
+    pmap.drawWaypoints(state.waypoints || [], { selected: nav.target && nav.target.kind === "waypoint" ? nav.target.name : null });
+    pmap.drawObstacles(state.obstacles || [], memoryS);
+    pmap.drawRobot(state.pose);
+    pmap.drawCandidate(candidate);
+  }
+
+  async function poll() {
+    if (polling) return;
+    polling = true;
+    try {
+      const state = await (await fetch("/api/state")).json();
+      window.__lastWaypoints = state.waypoints || [];
+      const nav = state.nav || {};
+      $("#simTime").textContent = `t = ${fmt(state.sim_time || 0, 1)} s`;
+      const badge = $("#statusBadge");
+      badge.textContent = STATUS_TEXT[nav.status] || nav.status || "空闲";
+      badge.className = `badge ${nav.status || "idle"}`;
+      const pose = state.pose || { x: 0, y: 0, yaw: 0 };
+      $("#poseText").textContent = `x=${fmt(pose.x)}  y=${fmt(pose.y)}  yaw=${fmt((pose.yaw || 0) * 180 / Math.PI, 1)}°`;
+      const vel = state.velocity || { vx: 0, vy: 0 };
+      $("#velText").textContent = `vx=${fmt(vel.vx)}  vy=${fmt(vel.vy)} m/s`;
+      const target = nav.target;
+      $("#targetText").textContent = target
+        ? `${target.name || "自由点"}${target.label && target.label !== target.name ? "「" + target.label + "」" : ""} (${fmt(target.x)}, ${fmt(target.y)})`
+        : "-";
+      $("#pathText").textContent = nav.path && nav.path.length ? `${nav.path.length} 个航点` : (nav.status === "running" ? "规划中" : "-");
+      const lr = nav.last_result;
+      $("#resultText").textContent = lr
+        ? (lr.ok ? `到达 · 误差 ${fmt(lr.final_error_m)} m · 用时 ${fmt(lr.elapsed_s, 1)} s`
+                 : `失败 · ${lr.reason || "未知原因"}`)
+        : "-";
+      $("#messageText").textContent = nav.message || "等待指令";
+      renderObstacles(state.obstacles || [], meta.camera.memory_s);
+      renderWaypoints(state.waypoints || []);
+      renderHistory(nav.history || []);
+      draw(state);
+    } catch (e) {
+      console.warn("poll failed", e);
+    } finally {
+      polling = false;
+      setTimeout(poll, 120);
+    }
+  }
+
+  init().catch((e) => { toast("加载地图失败: " + e.message, true); });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,331 @@
+"""Waypoint / arbitrary-point navigation for the holonomic-turning quadruped.
+
+The navigator owns the mission state machine and writes body-frame velocity
+commands to the robot at 50 Hz. It is thread-safe: the HTTP server queues
+requests (goto / stop) that the simulation thread picks up on its next tick.
+"""
+from __future__ import annotations
+
+import math
+import threading
+import time
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+from .config import ARRIVE_RADIUS, DEFAULT_SPEED, PATH_PADDING, ROBOT_RADIUS
+from .gridmap import OccupancyMap
+from .waypoints import Waypoint
+
+# ---- command calibration of the official ONNX policy (measured in sim) ----
+TURN_CMD = 0.60          # |wz| command used when rotating (gives ~0.55 rad/s)
+TURN_MIN_ERR = 0.45      # heading error (rad) above which we rotate in place
+TURN_DRIVE_ERR = 0.16    # heading error above which we steer while walking
+STEER_CMD = 0.40         # |wz| command while walking with a heading error
+SPEED_SLOPE = 0.92       # measured ground speed ~= 0.92 * cmd - 0.13
+SPEED_OFFSET = 0.13
+MAX_FORWARD_CMD = 0.62
+
+
+def wrap_angle(a: float) -> float:
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def speed_to_cmd(v: float) -> float:
+    return max(0.0, min(MAX_FORWARD_CMD, (v + SPEED_OFFSET) / SPEED_SLOPE))
+
+
+def cmd_to_speed(c: float) -> float:
+    return max(0.0, SPEED_SLOPE * c - SPEED_OFFSET)
+
+
+@dataclass
+class Target:
+    kind: str          # "point" | "waypoint"
+    x: float
+    y: float
+    name: Optional[str] = None
+    label: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {"kind": self.kind, "x": round(self.x, 3), "y": round(self.y, 3),
+                "name": self.name, "label": self.label}
+
+
+class Navigator:
+    def __init__(self, omap: OccupancyMap, radius: float = ROBOT_RADIUS,
+                 extra: float = PATH_PADDING, speed: float = DEFAULT_SPEED,
+                 arrive_radius: float = ARRIVE_RADIUS, obstacle_stop_dist: float = 0.85):
+        self.omap = omap
+        self.radius = radius
+        self.extra = extra
+        self.speed = speed
+        self.arrive_radius = arrive_radius
+        self.obstacle_stop_dist = obstacle_stop_dist
+
+        self._lock = threading.RLock()
+        self._pending: Optional[Dict] = None   # {"type": "goto"|"stop", ...}
+        self.revision = 0
+
+        # shared state (written by sim thread, read by web thread)
+        self.pose: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self.status = "idle"
+        self.message = "等待指令"
+        self.target: Optional[Target] = None
+        self.path: List[Tuple[float, float]] = []
+        self.path_index = 0
+        self.last_result: Optional[dict] = None
+        self.history: List[dict] = []
+
+        # sim-thread only state
+        self._mission_active = False
+        self._mission_started = 0.0
+        self._waiting_obstacle = False
+        self._replans = 0
+        self._progress = 0.0
+        self._last_cmd = (0.0, 0.0, 0.0)
+
+    # ------------------------------------------------------------ web API side
+    def request_goto_point(self, x: float, y: float) -> int:
+        with self._lock:
+            self.revision += 1
+            self._pending = {"type": "goto", "kind": "point", "x": float(x), "y": float(y)}
+            return self.revision
+
+    def request_goto_waypoint(self, wp: Waypoint) -> int:
+        with self._lock:
+            self.revision += 1
+            self._pending = {"type": "goto", "kind": "waypoint", "x": float(wp.x), "y": float(wp.y),
+                             "name": wp.name, "label": wp.label}
+            return self.revision
+
+    def request_stop(self) -> int:
+        with self._lock:
+            self.revision += 1
+            self._pending = {"type": "stop"}
+            return self.revision
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "status": self.status,
+                "message": self.message,
+                "revision": self.revision,
+                "target": self.target.to_dict() if self.target else None,
+                "path": [[round(p[0], 3), round(p[1], 3)] for p in self.path],
+                "path_index": self.path_index,
+                "last_result": self.last_result,
+                "history": list(self.history[-8:]),
+                "pose": {"x": round(self.pose[0], 3), "y": round(self.pose[1], 3),
+                         "yaw": round(self.pose[2], 4)},
+            }
+
+    def set_pose_from_robot(self, robot) -> None:
+        with self._lock:
+            self.pose = robot.pose()
+
+    # ------------------------------------------------------------ planning
+    def plan(self, start: Tuple[float, float], goal: Tuple[float, float]) -> Optional[List[Tuple[float, float]]]:
+        path = self.omap.astar(start, goal, radius=self.radius, extra=self.extra)
+        if path is None and self.extra > 0:
+            path = self.omap.astar(start, goal, radius=self.radius, extra=0.0)
+        return path
+
+    def _accept_request(self, robot) -> None:
+        with self._lock:
+            req = self._pending
+            self._pending = None
+        if req is None:
+            return
+        if req["type"] == "stop":
+            self._abort("stopped", "已立即停止")
+            robot.stop()
+            return
+        target = Target(kind=req["kind"], x=req["x"], y=req["y"], name=req.get("name"), label=req.get("label"))
+        pose = robot.pose()
+        snapped = self.omap.snap_to_free(target.x, target.y, radius=self.radius, extra=self.extra, max_dist_m=0.35)
+        if snapped is None:
+            snapped = self.omap.snap_to_free(target.x, target.y, radius=self.radius, extra=0.0, max_dist_m=0.35)
+        if snapped is None:
+            self._fail(target, "目标点不可通行（离障碍物太近）")
+            return
+        target.x, target.y = snapped
+        path = self.plan((pose[0], pose[1]), (target.x, target.y))
+        if path is None:
+            self._fail(target, "目标不可达（A* 找不到安全路径）")
+            return
+        with self._lock:
+            self.target = target
+            self.path = path
+            self.path_index = 0
+            self._progress = 0.0
+            self.status = "running"
+            self.message = f"前往 {self._target_text(target)}"
+            self._mission_active = True
+            self._mission_started = robot.sim_time
+            self._waiting_obstacle = False
+            self._replans = 0
+
+    def _target_text(self, t: Target) -> str:
+        if t.label and t.label != t.name:
+            return f"{t.name}「{t.label}」"
+        if t.name:
+            return t.name
+        return f"({t.x:.2f}, {t.y:.2f})"
+
+    def _fail(self, target: Target, reason: str) -> None:
+        with self._lock:
+            self.status = "failed"
+            self.message = reason
+            self.target = target
+            self.path = []
+            self._mission_active = False
+            self.last_result = {"ok": False, "reason": reason, "target": target.to_dict()}
+            self.history.append({"time": time.strftime("%H:%M:%S"), "event": "failed", "detail": reason})
+
+    def _abort(self, status: str, message: str) -> None:
+        with self._lock:
+            self.status = status
+            self.message = message
+            self._mission_active = False
+            self._waiting_obstacle = False
+
+    # ------------------------------------------------------------ sim thread tick
+    def update(self, robot, obstacles: List[dict], dt: float) -> None:
+        self._accept_request(robot)
+        pose = robot.pose()
+        with self._lock:
+            self.pose = pose
+            if not self._mission_active or self.target is None:
+                robot.stop()
+                return
+
+        tx, ty = self.target.x, self.target.y
+        dx, dy = tx - pose[0], ty - pose[1]
+        dist_goal = math.hypot(dx, dy)
+
+        # ---- arrival ----
+        if dist_goal < self.arrive_radius:
+            robot.stop()
+            with self._lock:
+                result = {
+                    "ok": True,
+                    "target": self.target.to_dict(),
+                    "final_error_m": round(dist_goal, 3),
+                    "elapsed_s": round(robot.sim_time - self._mission_started, 1),
+                    "replans": self._replans,
+                }
+                self.last_result = result
+                self.status = "arrived"
+                self.message = f"已到达 {self._target_text(self.target)}（误差 {dist_goal:.2f} m）"
+                self._mission_active = False
+                self.path = []
+                self.history.append({"time": time.strftime("%H:%M:%S"), "event": "arrived",
+                                     "detail": f"{self._target_text(self.target)} 误差 {dist_goal:.2f} m"})
+            return
+
+        # ---- dynamic obstacle guard: stop and wait ----
+        nearest = None
+        for ob in obstacles:
+            d = math.hypot(ob["x"] - pose[0], ob["y"] - pose[1])
+            if d < self.obstacle_stop_dist and (nearest is None or d < nearest):
+                nearest = d
+        if nearest is not None:
+            robot.stop()
+            with self._lock:
+                if not self._waiting_obstacle:
+                    self._waiting_obstacle = True
+                    self.history.append({"time": time.strftime("%H:%M:%S"), "event": "wait_obstacle",
+                                         "detail": f"动态障碍距离 {nearest:.2f} m，暂停等待"})
+                self.status = "avoiding"
+                self.message = f"检测到动态障碍（{nearest:.2f} m），停车等待"
+            return
+        if self._waiting_obstacle:
+            with self._lock:
+                self._waiting_obstacle = False
+                self.status = "running"
+                self.message = f"障碍已离开，继续前往 {self._target_text(self.target)}"
+
+        # ---- static clearance guard ----
+        clearance = self.omap.clearance_at(pose[0], pose[1])
+        if clearance < self.radius * 0.75:
+            robot.stop()
+            if self._replans < 4:
+                path = self.plan((pose[0], pose[1]), (tx, ty))
+                if path is not None:
+                    with self._lock:
+                        self.path = path
+                        self.path_index = 0
+                        self._progress = 0.0
+                        self._replans += 1
+                        self.status = "running"
+                        self.message = f"偏离安全区，重新规划（第 {self._replans} 次）"
+                    return
+            self._fail(self.target, "偏离安全区域且无法重新规划")
+            return
+
+        # ---- pure-pursuit path following ----
+        path = self.path
+        if len(path) < 2:
+            path = self.plan((pose[0], pose[1]), (tx, ty)) or []
+            with self._lock:
+                self.path = path
+                self.path_index = 0
+                self._progress = 0.0
+        if len(path) < 2:
+            robot.stop()
+            return
+
+        # project current pose onto the polyline near the current progress
+        cum = [0.0]
+        for i in range(len(path) - 1):
+            cum.append(cum[-1] + math.hypot(path[i + 1][0] - path[i][0], path[i + 1][1] - path[i][1]))
+        total = cum[-1]
+        hint = max(0, min(int(self.path_index), len(path) - 2))
+        best = None
+        for i in range(max(0, hint - 1), len(path) - 1):
+            ax, ay = path[i]
+            bx, by = path[i + 1]
+            abx, aby = bx - ax, by - ay
+            l2 = abx * abx + aby * aby
+            t = 0.0 if l2 < 1e-9 else max(0.0, min(1.0, ((pose[0] - ax) * abx + (pose[1] - ay) * aby) / l2))
+            px, py = ax + abx * t, ay + aby * t
+            d = math.hypot(pose[0] - px, pose[1] - py)
+            if best is None or d < best[0]:
+                best = (d, i, t, cum[i] + t * math.sqrt(l2))
+        _, seg_i, _, s_proj = best
+        progress = min(total, max(float(getattr(self, "_progress", 0.0)), s_proj))
+        with self._lock:
+            self.path_index = seg_i
+            self._progress = progress
+
+        # lookahead point at progress + 0.45 m along the path
+        s_look = min(total, progress + 0.45)
+        look = path[-1]
+        for i in range(len(path) - 1):
+            if cum[i] <= s_look <= cum[i + 1]:
+                seg_len = cum[i + 1] - cum[i]
+                u = 0.0 if seg_len < 1e-9 else (s_look - cum[i]) / seg_len
+                look = (path[i][0] + (path[i + 1][0] - path[i][0]) * u,
+                        path[i][1] + (path[i + 1][1] - path[i][1]) * u)
+                break
+        lx, ly = look
+        heading = math.atan2(ly - pose[1], lx - pose[0])
+        err = wrap_angle(heading - pose[2])
+
+        if abs(err) > TURN_MIN_ERR:
+            cmd = (0.0, 0.0, math.copysign(TURN_CMD, err))
+        else:
+            # slow down near the goal a little (keeps above the policy dead-zone)
+            v = self.speed
+            if dist_goal < 0.7:
+                v = max(0.20, self.speed * 0.7)
+            vx = speed_to_cmd(v) * max(0.55, math.cos(err))
+            wz = 0.0 if abs(err) < TURN_DRIVE_ERR else math.copysign(STEER_CMD, err)
+            cmd = (vx, 0.0, wz)
+        self._last_cmd = cmd
+        robot.set_command(*cmd)
+
+        # simple timeout
+        if robot.sim_time - self._mission_started > 150.0:
+            robot.stop()
+            self._fail(self.target, "导航超时（150 s）")

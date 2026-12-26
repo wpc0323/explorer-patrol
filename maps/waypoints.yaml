@@ -1,0 +1,28 @@
+frame_id: map
+loop: true
+waypoints:
+- name: W1
+  label: 北侧通道
+  x: 2.6
+  y: 2.8
+  kind: start
+- name: W2
+  label: 东北角
+  x: 3.0
+  y: -1.0
+  kind: point
+- name: W3
+  label: 东侧桌旁
+  x: 2.4
+  y: -3.2
+  kind: point
+- name: W4
+  label: 西南房间
+  x: -2.4
+  y: -0.8
+  kind: point
+- name: W5
+  label: 西北角
+  x: -2.4
+  y: 3.0
+  kind: point
