@@ -14,8 +14,9 @@ DEFAULT_WAYPOINTS_YAML = MAPS_DIR / "waypoints.yaml"
 
 # Robot / planning geometry (metres)
 ROBOT_RADIUS = 0.38          # conservative footprint of the quadruped
-PATH_PADDING = 0.05          # extra clearance while searching paths
-SNAP_RADIUS = 0.25           # annotation click snap search radius
+PATH_PADDING = 0.05          # extra clearance while searching paths (inflation margin)
+SNAP_RADIUS = 0.12           # annotation click snap search radius (matches old annotate_waypoints.py)
+TURN_THRESHOLD_DEG = 30.0    # turn >= threshold -> kind "turn", else "pass"
 ARRIVE_RADIUS = 0.22
 DEFAULT_SPEED = 0.30         # desired ground speed (m/s)
 MAX_SPEED = 0.40

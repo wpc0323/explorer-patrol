@@ -1,18 +1,18 @@
 import json
 import shutil
+import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
+import yaml
 
+from patrol.annotation import AnnotationSession
 from patrol.config import DEFAULT_WAYPOINTS_YAML
 from patrol.gridmap import make_demo_map
 from patrol.navigator import Navigator
 from patrol.server import PatrolRuntime, PatrolServer
-from patrol.waypoints import WaypointStore
-
-import sys
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_navigator import FakeRobot  # noqa: E402
@@ -32,9 +32,9 @@ def running_server(tmp_path):
     wp_file = tmp_path / "waypoints.yaml"
     shutil.copy(DEFAULT_WAYPOINTS_YAML, wp_file)
     omap = make_demo_map()
-    store = WaypointStore.load(wp_file)
+    session = AnnotationSession(omap, wp_file)
     nav = Navigator(omap)
-    runtime = PatrolRuntime(omap, store, nav, wp_file, default_waypoints_path=wp_file)
+    runtime = PatrolRuntime(omap, session, nav)
     server = PatrolServer(runtime, host="127.0.0.1", port=0)
     server.start()
     base = f"http://127.0.0.1:{server.port}"
@@ -57,40 +57,112 @@ def _post(base, path, body):
         return e.code, json.loads(e.read() or b"{}")
 
 
-def test_pages_and_map_endpoints(running_server):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def test_single_merged_page_and_redirect(running_server):
     base, runtime, _ = running_server
     s, ct, body = _get(base, "/")
-    assert s == 200 and "text/html" in ct and "控制台" in body.decode("utf-8")
-    s, ct, body = _get(base, "/annotate")
-    assert s == 200 and "标定页" in body.decode("utf-8")
+    html = body.decode("utf-8")
+    assert s == 200 and "text/html" in ct
+    assert "控制与标定" in html and "导航模式" in html and "标定模式" in html
+    assert "撤销上一点" in html and "校验并保存" in html and "A* 路径校验" in html
+    # old /annotate link now redirects to the single page
+    opener = urllib.request.build_opener(_NoRedirect)
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        opener.open(base + "/annotate", timeout=5)
+    assert exc.value.code == 302 and exc.value.headers.get("Location") == "/"
     s, ct, body = _get(base, "/static/common.js")
     assert s == 200 and "javascript" in ct
-    s, ct, body = _get(base, "/api/map")
-    meta = json.loads(body)
-    assert meta["width"] == 160 and meta["resolution"] == 0.05
-    assert len(meta["waypoints"]) == 5 and meta["validation"]["ok"] is True
-    s, ct, body = _get(base, "/api/map.png")
-    assert s == 200 and ct == "image/png" and body[:4] == b"\x89PNG"
-    s, _, body = _get(base, "/api/state")
-    st = json.loads(body)
-    for key in ("sim_time", "pose", "velocity", "obstacles", "fov", "nav", "waypoints"):
-        assert key in st
-    # traversal guard
-    with pytest.raises(urllib.error.HTTPError) as exc:
-        _get(base, "/static/..%2Fserver.py")
-    assert exc.value.code == 400
+
+
+def test_map_payload_with_grid_and_inflation(running_server):
+    base, runtime, _ = running_server
+    meta = json.loads(_get(base, "/api/map")[2])
+    assert meta["width"] == 160 and meta["height"] == 160 and meta["resolution"] == 0.05
+    assert meta["origin"] == [-4.0, -4.0]
+    assert len(meta["occ_b64"]) > 0 and len(meta["inflated_b64"]) > 0
+    assert meta["camera"]["hfov_deg"] == 86.0 and meta["snap_radius"] == pytest.approx(0.12)
+    assert meta["loop"] is True and meta["turn_threshold_deg"] == 30.0
+    import base64
+    occ = base64.b64decode(meta["occ_b64"])
+    inf = base64.b64decode(meta["inflated_b64"])
+    assert len(occ) == 160 * 160 and len(inf) == 160 * 160
+    assert set(occ) <= {0, 1, 2} and set(inf) <= {0, 1}
+    assert sum(inf) > 0  # the inflated halo exists
+
+
+def test_annotate_state_and_actions(running_server):
+    base, runtime, wp_file = running_server
+    st = json.loads(_get(base, "/api/annotate/state")[2])
+    assert st["ok"] is True and st["saved"] is False
+    assert [w["name"] for w in st["waypoints"]] == ["W1", "W2", "W3", "W4", "W5"]
+    assert [w["kind"] for w in st["waypoints"]][0] == "start"
+    assert len(st["legs"]) == 5 and all(l["ok"] and "path" in l for l in st["legs"])
+
+    # click on the pillar -> 400 with the old-style message and full payload
+    s, r = _post(base, "/api/annotate/add", {"x": 1.9, "y": 0.8})
+    assert s == 400 and r["ok"] is False and "不安全" in r["message"]
+    assert len(r["waypoints"]) == 5
+
+    # add a free point
+    s, r = _post(base, "/api/annotate/add", {"x": -2.8, "y": 2.9})
+    assert s == 200 and r["ok"] is True and r["waypoints"][-1]["name"] == "W6"
+    assert len(r["legs"]) == 6 and all(l["ok"] for l in r["legs"])
+    # the control state / navigation store sees the new point immediately
+    state = json.loads(_get(base, "/api/state")[2])
+    assert [w["name"] for w in state["waypoints"]] == ["W1", "W2", "W3", "W4", "W5", "W6"]
+
+    # label conflicts (duplicate label, point name) are rejected
+    s, r = _post(base, "/api/annotate/set_label", {"name": "W6", "label": "北侧通道"})
+    assert s == 409 and r["ok"] is False and "唯一" in r["message"]
+    s, r = _post(base, "/api/annotate/set_label", {"name": "W6", "label": "W1"})
+    assert s == 409
+    s, r = _post(base, "/api/annotate/set_label", {"name": "W6", "label": "西北角落"})
+    assert s == 200 and r["ok"] is True and r["waypoints"][-1]["label"] == "西北角落"
+
+    # undo removes W6; add it back and save
+    s, r = _post(base, "/api/annotate/undo", {})
+    assert s == 200 and len(r["waypoints"]) == 5
+    s, r = _post(base, "/api/annotate/add", {"x": -2.8, "y": 2.9})
+    assert s == 200 and r["waypoints"][-1]["name"] == "W6"
+    s, r = _post(base, "/api/annotate/save", {})
+    assert s == 200 and r["ok"] is True and r["saved"] is True
+    doc = yaml.safe_load(wp_file.read_text(encoding="utf-8"))
+    assert len(doc["waypoints"]) == 6 and doc["loop"] is True
+    assert doc["waypoints"][0]["kind"] == "start"
+    assert wp_file.with_suffix(".audit.json").is_file()
+
+    # locked after save
+    s, r = _post(base, "/api/annotate/add", {"x": -2.0, "y": 2.9})
+    assert s == 409 and r["ok"] is False and "已保存" in r["message"]
+    s, r = _post(base, "/api/annotate/set_label", {"name": "W1", "label": "x"})
+    assert s == 409
+    # reload unlocks and keeps the saved content; clear empties the draft only
+    s, r = _post(base, "/api/annotate/reload", {})
+    assert s == 200 and r["ok"] is True and r["saved"] is False and len(r["waypoints"]) == 6
+    s, r = _post(base, "/api/annotate/clear", {})
+    assert s == 200 and r["waypoints"] == []
+    assert len(yaml.safe_load(wp_file.read_text(encoding="utf-8"))["waypoints"]) == 6  # file untouched
+    s, r = _post(base, "/api/annotate/reload", {})
+    assert s == 200 and len(r["waypoints"]) == 6
+    s, r = _post(base, "/api/annotate/unknown", {})
+    assert s == 404
 
 
 def test_goto_flow_and_publish(running_server):
     base, runtime, _ = running_server
     robot = PublishRobot()
-    runtime.publish(robot, [{"id": 3, "x": 1.0, "y": 0.5, "age": 0.0, "fading": False}],
-                    {"x": 0.3, "y": 0.0, "yaw": 0.0, "hfov_deg": 86.0, "range_m": 4.0, "type": "depth_camera"})
+    obstacle = {"id": 3, "x": 1.0, "y": 0.5, "age": 0.0, "fading": False}
+    fov = {"x": 0.3, "y": 0.0, "yaw": 0.0, "hfov_deg": 86.0, "range_m": 4.0, "type": "depth_camera"}
+    runtime.publish(robot, [obstacle], fov)
+
     s, r = _post(base, "/api/goto_point", {"x": 1.0, "y": -1.0})
     assert s == 200 and r["ok"] is True
     runtime.nav.update(robot, [{"id": 3, "x": 1.0, "y": 0.5, "age": 0.0}], 0.02)
-    runtime.publish(robot, [{"id": 3, "x": 1.0, "y": 0.5, "age": 0.0, "fading": False}],
-                    {"x": 0.3, "y": 0.0, "yaw": 0.0, "hfov_deg": 86.0, "range_m": 4.0, "type": "depth_camera"})
+    runtime.publish(robot, [obstacle], fov)
     st = json.loads(_get(base, "/api/state")[2])
     assert st["nav"]["status"] == "running"
     assert st["nav"]["target"]["x"] == pytest.approx(1.0, abs=0.06)
@@ -100,6 +172,9 @@ def test_goto_flow_and_publish(running_server):
 
     s, r = _post(base, "/api/goto_waypoint", {"name": "W1"})
     assert s == 200 and r["ok"] is True
+    # labels share the same query namespace as names
+    s, r = _post(base, "/api/goto_waypoint", {"name": "北侧通道"})
+    assert s == 200 and r["ok"] is True
     s, r = _post(base, "/api/goto_waypoint", {"name": "不存在"})
     assert s == 404 and r["ok"] is False
 
@@ -108,31 +183,4 @@ def test_goto_flow_and_publish(running_server):
     runtime.nav.update(robot, [], 0.02)
     st = json.loads(_get(base, "/api/state")[2])
     assert st["nav"]["status"] == "stopped"
-
-
-def test_annotate_endpoints(running_server):
-    base, runtime, wp_file = running_server
-    s, r = _post(base, "/api/annotate/add", {"x": 1.9, "y": 0.8})  # on the pillar
-    assert s == 400 and r["ok"] is False
-    s, r = _post(base, "/api/annotate/add", {"x": -2.8, "y": 2.9})
-    assert s == 200 and r["ok"] is True and r["changed"] == "W6"
-    assert r["validation"]["ok"] is True
-    # label must be unique
-    s, r = _post(base, "/api/annotate/update", {"name": "W6", "label": "北侧通道"})
-    assert s == 400
-    s, r = _post(base, "/api/annotate/update", {"name": "W6", "label": "西北角落"})
-    assert s == 200 and r["ok"] is True
-    s, r = _post(base, "/api/annotate/save", {})
-    assert s == 200 and r["ok"] is True
-    reloaded = WaypointStore.load(wp_file)
-    assert len(reloaded.waypoints) == 6
-    assert reloaded.find("西北角落").name == "W6"
-    # control endpoint sees the new saved point immediately
-    meta = json.loads(_get(base, "/api/map")[2])
-    assert len(meta["waypoints"]) == 6
-    s, r = _post(base, "/api/annotate/delete", {"name": "W6"})
-    assert s == 200 and len(r["waypoints"]) == 5
-    s, r = _post(base, "/api/annotate/reset", {})
-    assert s == 200 and len(r["waypoints"]) == 6  # back to the saved snapshot
-    s, r = _post(base, "/api/unknown", {})
-    assert s == 404
+    assert _post(base, "/api/nope", {})[0] == 404

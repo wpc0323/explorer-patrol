@@ -1,4 +1,4 @@
-/* Shared helpers + canvas map renderer for both pages. */
+/* Shared helpers + canvas map renderer for the merged control/annotation page. */
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -11,7 +11,10 @@ async function postJSON(url, body) {
   let data = {};
   try { data = await res.json(); } catch (e) { /* ignore */ }
   if (!res.ok || data.ok === false) {
-    throw new Error(data.error || `请求失败 (${res.status})`);
+    const msg = data.message || data.error || `请求失败 (${res.status})`;
+    const err = new Error(msg);
+    err.payload = data;
+    throw err;
   }
   return data;
 }
@@ -33,13 +36,30 @@ const COLORS = {
   fovFill: "rgba(14, 165, 233, 0.16)",
   fovStroke: "rgba(14, 165, 233, 0.75)",
   obstacle: "#dc2626",
-  start: "#15803d",
-  waypoint: "#c2410c",
+  legOk: "#16a34a",
+  legBad: "#dc2626",
+  start: "#18c980",
+  turn: "#ffb020",
+  pass: "#2e9bff",
   target: "#15803d",
   candidate: "#7c3aed",
   text: "#1c2430",
   muted: "#5b6675",
 };
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function loadMapData() {
+  const meta = await (await fetch("/api/map")).json();
+  meta.occBytes = b64ToBytes(meta.occ_b64);
+  meta.inflatedBytes = b64ToBytes(meta.inflated_b64);
+  return meta;
+}
 
 function worldBounds(meta) {
   const w = meta.width * meta.resolution;
@@ -48,13 +68,41 @@ function worldBounds(meta) {
 }
 
 class PatrolMap {
-  constructor(canvas, meta, img) {
+  constructor(canvas, mapData) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
-    this.meta = meta;
-    this.img = img;
-    this.bounds = worldBounds(meta);
+    this.meta = mapData;
+    this.W = mapData.width;
+    this.H = mapData.height;
+    this.res = mapData.resolution;
+    this.ox = mapData.origin[0];
+    this.oy = mapData.origin[1];
+    this.bounds = worldBounds(mapData);
     this.scale = 1; this.x0 = 0; this.y0 = 0; this.cw = 0; this.ch = 0;
+
+    // Build a W x H raster in the old annotate palette:
+    // free #f2f2f2, occupied #1a1d20, unknown #5f7579, inflated-free overlay pink.
+    const off = document.createElement("canvas");
+    off.width = this.W; off.height = this.H;
+    const octx = off.getContext("2d");
+    const img = octx.createImageData(this.W, this.H);
+    const occ = mapData.occBytes, inf = mapData.inflatedBytes;
+    for (let i = 0; i < this.W * this.H; i++) {
+      const v = occ[i];
+      let r = 95, g = 117, b = 121;               // unknown
+      if (v === 0) { r = 242; g = 242; b = 242; } // free
+      else if (v === 1) { r = 26; g = 29; b = 32; } // occupied
+      if (v === 0 && inf[i] === 1) {               // free but inside inflated zone
+        const a = 0.62;
+        r = Math.round(242 * (1 - a) + 255 * a);
+        g = Math.round(242 * (1 - a) + 105 * a);
+        b = Math.round(242 * (1 - a) + 105 * a);
+      }
+      img.data[i * 4] = r; img.data[i * 4 + 1] = g; img.data[i * 4 + 2] = b; img.data[i * 4 + 3] = 255;
+    }
+    octx.putImageData(img, 0, 0);
+    this.off = off;
+
     this.resize();
     if (window.ResizeObserver) {
       this._ro = new ResizeObserver(() => this.resize());
@@ -71,9 +119,9 @@ class PatrolMap {
     this.canvas.height = Math.round(ch * dpr);
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.cw = cw; this.ch = ch;
-    const pad = 14;
-    const mw = this.bounds.xmax - this.bounds.xmin;
-    const mh = this.bounds.ymax - this.bounds.ymin;
+    const pad = 26;
+    const mw = this.W * this.res;
+    const mh = this.H * this.res;
     this.scale = Math.min((cw - 2 * pad) / mw, (ch - 2 * pad) / mh);
     this.x0 = (cw - mw * this.scale) / 2;
     this.y0 = (ch - mh * this.scale) / 2;
@@ -89,6 +137,11 @@ class PatrolMap {
     return [b.xmin + (px - this.x0) / this.scale, b.ymax - (py - this.y0) / this.scale];
   }
 
+  inMap(wx, wy) {
+    const b = this.bounds;
+    return wx >= b.xmin && wx <= b.xmax && wy >= b.ymin && wy <= b.ymax;
+  }
+
   drawBase() {
     const ctx = this.ctx, b = this.bounds;
     ctx.clearRect(0, 0, this.cw, this.ch);
@@ -97,32 +150,40 @@ class PatrolMap {
     const [mx, my] = this.w2c(b.xmin, b.ymax);
     const mw = (b.xmax - b.xmin) * this.scale;
     const mh = (b.ymax - b.ymin) * this.scale;
+
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(this.img, mx, my, mw, mh);
-    ctx.strokeStyle = "#8d99a8";
+    ctx.drawImage(this.off, mx, my, mw, mh);
+
+    // 1 m grid lines + axis ticks (old annotate page style)
+    ctx.save();
     ctx.lineWidth = 1;
-    ctx.strokeRect(mx + 0.5, my + 0.5, mw - 1, mh - 1);
-    // axis ticks (metres)
-    ctx.fillStyle = "#5b6675";
-    ctx.font = '11px ui-monospace, Consolas, monospace';
+    ctx.strokeStyle = "rgba(60, 80, 95, 0.28)";
+    ctx.font = "11px ui-monospace, Consolas, monospace";
+    ctx.fillStyle = "#3f4b5a";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    for (let gx = Math.ceil(b.xmin); gx <= b.xmax; gx++) {
-      const [px] = this.w2c(gx, b.ymax);
-      ctx.fillText(`${gx}`, px, my + mh + 2);
+    for (let xm = Math.ceil(b.xmin); xm <= b.xmax + 1e-9; xm++) {
+      const [px] = this.w2c(xm, b.ymin);
+      ctx.beginPath(); ctx.moveTo(px, my); ctx.lineTo(px, my + mh); ctx.stroke();
+      ctx.fillText(String(xm), px, my + mh + 4);
     }
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    for (let gy = Math.ceil(b.ymin); gy <= b.ymax; gy++) {
-      const [, py] = this.w2c(b.xmin, gy);
-      ctx.fillText(`${gy}`, mx - 3, py);
+    for (let ym = Math.ceil(b.ymin); ym <= b.ymax + 1e-9; ym++) {
+      const [, py] = this.w2c(b.xmin, ym);
+      ctx.beginPath(); ctx.moveTo(mx, py); ctx.lineTo(mx + mw, py); ctx.stroke();
+      ctx.fillText(String(ym), mx - 4, py);
     }
+    ctx.strokeStyle = "#8d99a8";
+    ctx.strokeRect(mx + 0.5, my + 0.5, mw - 1, mh - 1);
+    ctx.restore();
   }
 
-  _polyline(points, color, width, dash = []) {
+  _polyline(points, color, width, dash = [], alpha = 1) {
     if (!points || points.length < 2) return;
     const ctx = this.ctx;
     ctx.save();
+    ctx.globalAlpha = alpha;
     ctx.strokeStyle = color;
     ctx.lineWidth = width;
     ctx.lineJoin = "round";
@@ -137,8 +198,16 @@ class PatrolMap {
     ctx.restore();
   }
 
+  drawLegs(legs) {
+    if (!legs) return;
+    for (const leg of legs) {
+      if (!leg.path || leg.path.length < 2) continue;
+      this._polyline(leg.path, leg.ok ? COLORS.legOk : COLORS.legBad, 2.0, [], 0.85);
+    }
+  }
+
   drawPath(points) {
-    this._polyline(points, COLORS.path, 2.2, [7, 5]);
+    this._polyline(points, COLORS.path, 2.4, [7, 5]);
   }
 
   drawFov(fov) {
@@ -176,28 +245,28 @@ class PatrolMap {
     ctx.textBaseline = "bottom";
     for (const wp of waypoints) {
       const [px, py] = this.w2c(wp.x, wp.y);
-      const isStart = wp.kind === "start";
+      const color = wp.kind === "start" ? COLORS.start : wp.kind === "turn" ? COLORS.turn : COLORS.pass;
       const selected = opts.selected === wp.name;
       ctx.beginPath();
-      ctx.arc(px, py, selected ? 7.5 : 5.5, 0, Math.PI * 2);
-      ctx.fillStyle = isStart ? COLORS.start : COLORS.waypoint;
+      ctx.arc(px, py, selected ? 8 : 6.5, 0, Math.PI * 2);
+      ctx.fillStyle = color;
       ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = "#071015";
       ctx.stroke();
       if (selected) {
         ctx.beginPath();
-        ctx.arc(px, py, 11, 0, Math.PI * 2);
+        ctx.arc(px, py, 11.5, 0, Math.PI * 2);
         ctx.strokeStyle = COLORS.candidate;
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.6;
         ctx.stroke();
       }
-      const text = wp.label && wp.label !== wp.name ? `${wp.name} ${wp.label}` : wp.name;
+      const text = wp.label && wp.label !== wp.name ? `${wp.name} [${wp.label}]` : wp.name;
       ctx.lineWidth = 3;
-      ctx.strokeStyle = "rgba(255,255,255,0.9)";
-      ctx.strokeText(text, px + 8, py - 6);
-      ctx.fillStyle = COLORS.text;
-      ctx.fillText(text, px + 8, py - 6);
+      ctx.strokeStyle = "rgba(255,255,255,0.92)";
+      ctx.strokeText(text, px + 9, py - 5);
+      ctx.fillStyle = "#17202a";
+      ctx.fillText(text, px + 9, py - 5);
     }
     ctx.restore();
   }
@@ -316,12 +385,4 @@ class PatrolMap {
     ctx.stroke();
     ctx.restore();
   }
-}
-
-async function loadMapInto(canvas) {
-  const meta = await (await fetch("/api/map")).json();
-  const img = new Image();
-  img.src = "/api/map.png";
-  await img.decode();
-  return new PatrolMap(canvas, meta, img);
 }

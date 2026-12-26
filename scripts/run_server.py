@@ -18,13 +18,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from patrol.annotation import AnnotationSession  # noqa: E402
 from patrol.config import DEFAULT_MAP_YAML, DEFAULT_WAYPOINTS_YAML  # noqa: E402
 from patrol.gridmap import OccupancyMap  # noqa: E402
 from patrol.navigator import Navigator  # noqa: E402
 from patrol.perception import DepthCameraPerception  # noqa: E402
 from patrol.robot import QuadrupedSim  # noqa: E402
 from patrol.server import PatrolRuntime, PatrolServer  # noqa: E402
-from patrol.waypoints import WaypointStore  # noqa: E402
 
 PERCEPTION_PERIOD = 0.08  # seconds of sim time between perception frames (12.5 Hz)
 
@@ -53,21 +53,23 @@ def main() -> int:
     args = parser.parse_args()
 
     omap = OccupancyMap.load(args.map)
-    store = WaypointStore.load(args.waypoints)
+    session = AnnotationSession(omap, args.waypoints)
     robot = QuadrupedSim()
     perception = DepthCameraPerception()
     nav = Navigator(omap)
     robot.settle(0.6)
     nav.set_pose_from_robot(robot)
 
-    runtime = PatrolRuntime(omap, store, nav, Path(args.waypoints), default_waypoints_path=Path(args.waypoints))
+    runtime = PatrolRuntime(omap, session, nav)
     server = PatrolServer(runtime, host=args.host, port=args.port)
     server.start()
 
     ip = lan_ip()
     print(f"[explorer-patrol] map: {args.map}  ({omap.width}x{omap.height} @ {omap.resolution} m)")
-    print(f"[explorer-patrol] 控制页   http://{ip}:{server.port}/          (本机 http://127.0.0.1:{server.port}/)")
-    print(f"[explorer-patrol] 标定页   http://{ip}:{server.port}/annotate")
+    if session.load_warning:
+        print(f"[explorer-patrol] 警告: {session.load_warning}")
+    print(f"[explorer-patrol] 页面   http://{ip}:{server.port}/          (本机 http://127.0.0.1:{server.port}/)")
+    print(f"[explorer-patrol] 控制与标定在同一页：导航模式点地图选点前往；切到标定模式点地图加过程点。")
     print("[explorer-patrol] Ctrl+C 结束（或在页面点击退出时调用 /api/shutdown）")
     if not args.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(f"http://127.0.0.1:{server.port}/")).start()

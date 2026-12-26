@@ -2,16 +2,18 @@
 
 DOBOT Explorer 四足机器人的**动态标点导航**项目（仿真 + 局域网网页）。
 
-> 本项目是全新仓库。旧的 `wpc0323/embody-mujoco`（LIMO 四轮巡检）只作为思路参考，没有修改，也没有拷贝其代码。
+> 本项目是全新仓库。旧的 `wpc0323/embody-mujoco`（LIMO 四轮巡检）只作为思路参考，没有修改其代码；
+> 标定功能按该仓库 `scripts/annotate_waypoints.py` 的完整能力在新项目中重写（见 `patrol/annotation.py`）。
 > 四足模型与行走策略来自越疆官方仓库 `Dobot-Team/dobot_rover_simulation`（详见文末致谢）。
 
 ## 这个项目现在能做什么（S1–S3 仿真闭环）
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| **S1** 局域网标定页 + 控制页，实时显示狗位姿 | ✅ 仿真完成 | 新网页，两个页面：`/annotate` 标定、`/` 控制；服务默认监听 `0.0.0.0:8765`，同一局域网的电脑用浏览器即可访问 |
-| **S2** 地图任意选点 →「前往」 | ✅ 仿真完成 | 点击地图任意安全位置或标定点 → A* 规划 → 四足闭环行走 → 到点停稳（误差约 0.22 m），支持「立即停止」、动态障碍停车等待 |
+| **S1** 单页网页：控制 + 标定在同一页，局域网访问，实时显示狗位姿 | ✅ 仿真完成 | 一个页面 `/`：顶栏切换「导航模式 / 标定模式」；服务默认监听 `0.0.0.0:8765`，同一局域网的电脑用浏览器即可访问；`/annotate` 自动跳回主页 |
+| **S2** 地图任意选点 →「前往」 | ✅ 仿真完成 | 导航模式下点击地图任意安全位置或标定点 → A* 规划 → 四足闭环行走 → 到点停稳（误差约 0.22 m），支持「立即停止」、动态障碍停车等待 |
 | **S3** 动态障碍红点 + 深度相机视野扇形 | ✅ 仿真完成 | 移动障碍物（人形圆柱）在场景中走动；仿真深度相机按 86° FOV / 4 m 做射线扫描，只把「不属于静态地图的物体」跟踪成红点；离开视野约 0.8 s 后消失；网页画出随狗朝向转动的扇形 |
+| **标定工具**（按旧仓库 `annotate_waypoints.py` 完整移植） | ✅ 仿真完成 | 膨胀禁区粉色图层 + 世界网格；点击顺序加点、安全格吸附（`snap_radius=0.12`）；每步 A* 连通 + 闭环校验并画出 A* 路径；自动分类 `start / turn / pass`（默认转角阈值 30°）、显示转角与净距；标签唯一性校验；撤销(Z)/清空(C)/保存(S) 快捷键；保存写入 YAML + `.audit.json` 并锁定草稿，可「重新载入已保存」继续编辑 |
 | **S5 前哨** 真狗探测包 | ✅ 脚本/清单就绪，待上机 | `scripts/probe/`：只读探测高层 SDK 位姿、低层 DDS 深度流、MID-360 取数路线 |
 | 真狗适配（定位/导航/深度实车） | ⏳ 待探测结论 | 见 `scripts/probe/README.md` |
 
@@ -29,9 +31,8 @@ python scripts/make_demo_map.py
 
 # 3. 启动仿真 + 网页服务（默认 0.0.0.0:8765，按真实时间运行）
 python scripts/run_server.py
-#    启动后终端会打印本机局域网地址，例如：
-#    控制页 http://192.168.x.x:8765/
-#    标定页 http://192.168.x.x:8765/annotate
+#    启动后终端会打印本机 / 局域网地址，例如：
+#    http://192.168.x.x:8765/   （控制 + 标定同一个页面）
 
 # 可选参数
 python scripts/run_server.py --port 8765 --viewer        # 同时打开 MuJoCo 窗口
@@ -39,12 +40,15 @@ python scripts/run_server.py --fast --duration 30        # 不按墙钟限速（
 python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 ```
 
-另一台电脑（同一局域网）直接打开 `http://<主机IP>:8765/` 即可：
+另一台电脑（同一局域网）直接打开 `http://<主机IP>:8765/`，**所有功能都在这一页上**，用右上角切换模式：
 
-- **控制页 `/`**：地图、机械狗位姿箭头、深度相机视野扇形、动态障碍红点（带 `#ID` 和淡出）、标定点列表、点击地图选点（紫色候选圈）→「前往此处」、任务日志、红色「立即停止」。
-- **标定页 `/annotate`**：点击地图新增标定点（服务端自动吸附安全格 + 校验 A* 连通性与闭环）、编辑标签/删除、保存到 `maps/waypoints.yaml`；保存后控制页立即生效。
+- **导航模式（默认）**：地图上显示机械狗位姿箭头、深度相机视野扇形、动态障碍红点（带 `#ID` 和淡出）、按类型着色的过程点（起点绿 / 转弯橙 / 过程点蓝）、A* 路径预览；点击地图选点 → 紫色候选圈 →「前往此处」；右侧有导航状态、标定点「前往」按钮、任务日志、红色「立即停止」。
+- **标定模式**：点地图按顺序添加过程点（与旧 `annotate_waypoints.py` 一致：安全区点吸附到本格中心，不安全处点只在 0.12 m 内吸附安全格，过远拒绝；立即做 A* 相邻段与闭环校验；自动算 `start / turn / pass`、转角、净距）。
+  - 右侧表格：点名、可编辑标签（唯一性校验）、类型、坐标、转角、净距、「前往」；A* 校验表列出每段连通的路径长度与点数。
+  - 按钮 / 快捷键：撤销上一点 `Z/Backspace`、清空 `C`、校验并保存 `S`、重新载入已保存。
+  - 保存写入 `maps/waypoints.yaml`（含 `kind / turn_deg / clearance_m / label`）并生成 `maps/waypoints.audit.json`；保存后草稿锁定，点「重新载入已保存」可继续改。机器人仿真一直在运行，标定模式下同样能看到实时位姿、红点与扇形。
 
-> 网页只轮询 `/api/state`（约 8 Hz）；标定页与控制页是两个独立页面，共用同一份标定文件。局域网内**没有登录鉴权**，请在可信网络使用。
+> 网页轮询 `/api/state`（约 8 Hz），标定操作走 `/api/annotate/*`；局域网内**没有登录鉴权**，请在可信网络使用。
 
 ## 仿真怎么工作
 
@@ -57,7 +61,7 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
               └───────────────────────────┬──────────────────────────────────────┘
                                           │ 共享状态（RLock）
                                   HTTP 服务线程 0.0.0.0:8765
-                              / 控制页    /annotate 标定页
+                            单页：导航模式 / 标定模式
 ```
 
 ### 四足机器人（`patrol/robot.py`）
@@ -86,31 +90,43 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 - 视野扇形：以相机实际位置为顶点、朝向为轴、86° 张角、4 m 半径的半透明扇形，随狗的位置与朝向实时变化。
 - 说明：这是**几何射线**模拟的「理想深度相机」，没有噪声和误检；真机接深度图后只需替换感知源，`obstacles[]` / `fov` 协议与网页不变。
 
+### 标定会话（`patrol/annotation.py`）
+
+把旧仓库 `scripts/annotate_waypoints.py` 的 `AnnotationState` 完整移植到新项目，并在服务端作为唯一草稿状态：
+
+- 4 态显示图层：空闲 / 占用 / 未知 / 安全膨胀禁区（半径 0.38 m + 余量 0.05 m，由 `/api/map` 下发原始栅格字节，前端按旧配色渲染并叠加 1 m 网格与刻度）。
+- 吸附规则：点在安全格 → 吸附到本格中心；点在占用/未知/膨胀区 → 仅在 `snap_radius`（0.12 m）内找最近安全格（同距取净距更大者），否则拒绝并提示。
+- 每次添加都校验「上一点 → 新点」与「新点 → 起点（loop 闭环）」的 A*；不通过则回滚并返回原文提示。
+- 点类型：第 1 点 `start`；其余按相邻段夹角（loop 时末点也看向起点）与 `turn_threshold_deg=30°` 判 `turn / pass`，并记录 `turn_deg` 与 `clearance_m`。
+- 标签：空/控制字符/超过 32 字符拒绝；与所有点名、标签不区分大小写唯一。
+- 保存：≥2 点、全部安全、全部连通才写入 `maps/waypoints.yaml`（`frame_id / loop / turn_threshold_deg / waypoints`）与 `maps/waypoints.audit.json`（含每条 A* 路径），保存后草稿锁定；`reload` 重新载入已保存文件并解锁。
+- 每次成功的标定修改都会同步到 `PatrolRuntime.store`，所以右侧「前往」、导航 `/api/goto_waypoint` 与 `/api/state` 的 `waypoints` 立即生效。
+
 ### 网页与接口（`patrol/server.py`、`web/`）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/` | 控制页 |
-| GET | `/annotate` | 标定页 |
-| GET | `/api/map` / `/api/map.png` | 地图元数据/校验结果；PNG 栅格图（服务端纯 zlib 生成） |
+| GET | `/` | 单页（导航模式 + 标定模式） |
+| GET | `/annotate` | 302 跳转到 `/`（兼容旧链接） |
+| GET | `/api/map` | 地图元数据 + 原始栅格（`occ_b64`：0 空闲/1 占用/2 未知；`inflated_b64`：膨胀禁区）+ 相机/吸附/阈值参数 |
 | GET | `/api/state` | 位姿、速度、`obstacles[]`、`fov`、`nav`、`waypoints` |
-| GET | `/api/annotate/data` | 标定页初始数据 |
+| GET | `/api/annotate/state` | 当前标定草稿：`waypoints[]`、`legs[]`（含 A* 路径）、`total_length_m`、`saved` 等 |
 | POST | `/api/goto_point {x,y}` | 前往地图任意点 |
 | POST | `/api/goto_waypoint {name}` | 前往已标定点（点名或标签均可） |
 | POST | `/api/stop` | 立即停止 |
-| POST | `/api/annotate/add {x,y,label?}` | 新增标定点（吸附 + A* 校验，非法返回 400） |
-| POST | `/api/annotate/update {name,label?,new_name?,x?,y?}` | 改标签/改名/微调位置 |
-| POST | `/api/annotate/delete {name}` | 删除（校验失败会回滚） |
-| POST | `/api/annotate/save` / `/api/annotate/reset` | 保存到 `maps/waypoints.yaml` / 恢复为已保存版本 |
+| POST | `/api/annotate/add {x,y}` | 添加过程点（吸附 + A* 校验；失败返回 400/409 与完整草稿） |
+| POST | `/api/annotate/set_label {name,label}` | 修改标签（唯一性校验；锁定后 409） |
+| POST | `/api/annotate/undo` / `clear` | 撤销上一点 / 清空草稿（锁定后 409） |
+| POST | `/api/annotate/save` / `reload` | 校验并保存（写 YAML + 审计 JSON 并锁定）/ 重新载入已保存并解锁 |
 | POST | `/api/shutdown` | 停止服务 |
 
 ## 自动测试
 
 ```bash
 python -m pytest -q tests
-# 27 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/校验、标定增删改与回滚、
-# 深度感知检测/跟踪/遮挡/离开视野淡出消失、导航状态机/障碍停车/到达/立即停止、
-# 仿真端到端绕墙进左房间 + 停车、HTTP 全部接口。
+# 34 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/校验、标定会话（吸附/转角分类/撤销清空/
+# 保存格式与审计/锁定与重载/标签冲突）、深度感知检测/跟踪/遮挡/离开视野淡出消失、
+# 导航状态机/障碍停车/到达/立即停止、仿真端到端绕墙进左房间 + 停车、单页 HTTP 全部接口。
 ```
 
 ## 目录结构
@@ -121,14 +137,15 @@ explorer-patrol/
 ├─ patrol/
 │  ├─ arena.py             场地（静态墙/柱 + 动态障碍轨迹 + 起点 + 相机参数）
 │  ├─ config.py            路径与常量
-│  ├─ gridmap.py           PGM/YAML/PNG、膨胀、A*、视线压缩
-│  ├─ waypoints.py         标定点存储与校验
+│  ├─ gridmap.py           PGM/YAML、膨胀、A*、视线压缩
+│  ├─ waypoints.py         标定点数据结构、标签规范化
+│  ├─ annotation.py        标定会话（旧 annotate_waypoints 完整逻辑）+ YAML/审计导出
 │  ├─ scene.py             运行时 MuJoCo 场景拼装
 │  ├─ robot.py             四足仿真 + ONNX 策略封装
 │  ├─ perception.py        深度相机射线感知 + 红点跟踪/消失 + 视野扇形
 │  ├─ navigator.py         任务状态机 + 纯追踪 + 停车等待 + 停止
 │  └─ server.py            HTTP 服务与 API
-├─ web/                    control.html / annotate.html / common.js / style.css
+├─ web/                    control.html（合并单页）/ common.js / style.css
 ├─ maps/                   demo_map.pgm|yaml、waypoints.yaml
 ├─ scripts/
 │  ├─ make_demo_map.py
@@ -142,7 +159,7 @@ explorer-patrol/
 - 这是**仿真**版本：真狗适配层（SDK 运动 / 位姿 / 深度流）尚未实现，等 `scripts/probe/` 的探测结论（位姿漂移、深度可用性、MID-360 能否从 LAN 取数）再定路线。
 - 仿真感知用几何射线模拟理想深度相机，没有噪声、误检；真狗深度图需要标定 raw→米 与真实 FOV（`patrol/config.py` 改 `CAM_*` 即可）。
 - 移动障碍物由脚本驱动、几何为 mocap 圆柱；S4 真机级动态避障（绕行/局部规划）尚未做，目前是「停车等待」策略。
-- 标定期间新点会被立即校验；若想把点插到序列中间或调整顺序，目前只能删除后重加。
+- 标定遵循旧 `annotate_waypoints.py` 的顺序追加模型（撤销/清空/重载）；不支持把点插到序列中间或拖动改位置。
 - 速度标定基于官方 ONNX 策略在当前模型上的实测，换策略/换模型需要重新标 `patrol/navigator.py` 顶部常量。
 
 ## 致谢与许可
