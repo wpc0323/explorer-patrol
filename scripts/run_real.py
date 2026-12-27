@@ -9,7 +9,7 @@ Run on the robot's Ubuntu with the SDK venv (it has dobot_quad + gRPC + PyYAML;
 numpy is installed offline from ~/explorer-vision/wheels)::
 
     ~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser --read-only
-    ~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser --speed 0.12 --speed-ratio 30
+    ~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser --speed 0.35 --speed-ratio 70
 
 Safety defaults:
 * `--read-only` never sends motion commands (only reads pose/state);
@@ -74,8 +74,10 @@ def main() -> int:
                     help="标定点文件；默认 --map 同名 .yaml 旁的 waypoints.yaml 或 maps/real_waypoints.yaml")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--speed", type=float, default=0.12, help="巡航速度 m/s（真机建议 0.10~0.20）")
-    ap.add_argument("--speed-ratio", type=int, default=30, help="SDK 速度档位 10~100")
+    ap.add_argument("--speed", type=float, default=0.35,
+                    help="下发给机器人的巡航速度指令 m/s（RL 步态需 ≥0.30 才会迈步，实测地面速度约为指令的 0.4~0.5 倍）")
+    ap.add_argument("--speed-ratio", type=int, default=70,
+                    help="SDK 速度档位 10~100（实测 <50 时小速度指令几乎原地不动，默认 70）")
     ap.add_argument("--turn-cmd", type=float, default=0.4, help="原地转向角速度 rad/s")
     ap.add_argument("--steer-cmd", type=float, default=0.3, help="边走边修正角速度 rad/s")
     ap.add_argument("--allow-goto", action="store_true",

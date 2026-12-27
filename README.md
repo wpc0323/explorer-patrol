@@ -201,12 +201,13 @@ cd ~/explorer-patrol-linux/explorer-patrol
 #    Windows 浏览器打开 http://192.168.1.20:8765/ ，能看到机械狗位姿箭头与状态
 
 # 4) 低速运动（先确认狗在 WALK 站稳、周围 2 m 空旷、遥控器 LT+B 就绪）
-~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser --speed 0.12 --speed-ratio 30
+#    实测 vx=0.25/ratio=40 几乎不动，0.35/60 约 0.12 m/s，0.5/80 约 0.26 m/s
+~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser --speed 0.35 --speed-ratio 70
 #    在网页「建图模式」里用 WASD / 方向按钮点动（同样 0.6 s 看门狗，松手即停）
 ```
 
 说明：
-- `patrol/real_backend.py::RealQuadruped` 启动时把 SDK 初始 `pos_body/ori_body` 归零到我们地图原点；后台线程约 10 Hz 读 `get_state()`，把最新速度指令按 0.25 s 的 `velocity_sequence(..., stand_down_after=False)` 分块下发；命令超过 0.6 s 未更新就发零速度块原地站立；速度限幅 vx ±0.35 m/s、vy ±0.30 m/s、wz ±0.6 rad/s。
+- `patrol/real_backend.py::RealQuadruped` 启动时把 SDK 初始 `pos_body/ori_body` 归零到我们地图原点；后台线程约 10 Hz 读 `get_state()`，把最新速度指令按 0.8 s 的 `velocity_sequence(..., stand_down_after=False)` 分块下发；运动前若状态不是 WALK 会先调用 `walk()`；RL 步态对很小的速度指令只做重心偏移不迈步，所以非零平移指令会被抬到下限 `min_linear=0.30 m/s`（保持方向）；默认 `speed_ratio=70`；命令超过 0.6 s 未更新就发零速度块原地站立；速度限幅 vx ±0.35 m/s、vy ±0.30 m/s、wz ±0.6 rad/s。
 - `Navigator(real_units=True)` 直接用物理单位（m/s、rad/s）下指令；`goto_enabled=False` 时所有「前往」请求直接拒绝并提示（因为当前加载的地图必须先和真实场地一致）。
 - 真机模式下**建图模式 = 手动遥控 + 位姿显示**；`MappingSession` 的真机扫描（深度/激光数字流）尚未接入——等确认传感器链路后，把真实扫描喂给同一套 `MappingSession` 即可，不需要改网页协议。
 - 真机模式只依赖 `numpy / PyYAML / grpcio / dobot_quad`，不会 import `mujoco / onnxruntime / scipy`（`gridmap` 在无 scipy 时自动用内置 Dijkstra 距离变换）。

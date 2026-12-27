@@ -13,7 +13,10 @@ Run it with the SDK venv on the robot Ubuntu::
 Typical behaviour:
 * initial SDK pose is subtracted so the robot starts at our map origin (0, 0, 0);
 * a background thread polls the body state (~10 Hz) and executes the latest
-  velocity command as blocking ``velocity_sequence`` chunks (~0.25 s each);
+  velocity command as blocking ``velocity_sequence`` chunks (~0.8 s each);
+* the RL walk gait ignores tiny velocity commands (measured: vx=0.25 @ ratio 40
+  moves ~1 cm/s, vx=0.35 @ ratio 60 ~0.12 m/s) and needs WALK state, so before
+  moving we ensure ``walk()`` and lift small linear commands to ``min_linear``;
 * if no fresh command arrives for ``cmd_timeout_s`` the thread sends a zero
   velocity chunk so the robot stands still;
 * commands are clamped to safe speeds (vx ±0.35 m/s, vy ±0.30 m/s, wz ±0.6 rad/s).
@@ -31,11 +34,11 @@ def _wrap(a: float) -> float:
 
 
 class RealQuadruped:
-    def __init__(self, robot_addr: str = "192.168.5.2:50051", speed_ratio: int = 30,
-                 chunk_s: float = 0.25, cmd_timeout_s: float = 0.6,
+    def __init__(self, robot_addr: str = "192.168.5.2:50051", speed_ratio: int = 70,
+                 chunk_s: float = 0.8, cmd_timeout_s: float = 0.6,
                  motion_enabled: bool = True, pose_offset: bool = True,
                  max_vx: float = 0.35, max_vy: float = 0.30, max_wz: float = 0.6,
-                 enable_safety_ready: bool = True):
+                 min_linear: float = 0.30, enable_safety_ready: bool = True):
         from dobot_quad import RobotClient  # only the SDK venv on the robot provides this
 
         self.robot_addr = robot_addr
@@ -46,6 +49,9 @@ class RealQuadruped:
         self.max_vx = float(max_vx)
         self.max_vy = float(max_vy)
         self.max_wz = float(max_wz)
+        # RL walk only steps above a minimum speed; lift smaller translation commands
+        self.min_linear = float(min_linear)
+        self._last_walk_t = -1e9
 
         self._lock = threading.RLock()
         self._client = RobotClient(robot_addr)
@@ -119,6 +125,7 @@ class RealQuadruped:
                 active = False
             try:
                 if active:
+                    self._ensure_walk()
                     self._send_chunk(vx, vy, wz, self.chunk_s)
                     was_moving = True
                 elif was_moving:
@@ -145,7 +152,35 @@ class RealQuadruped:
         except Exception:
             pass
 
+    def _ensure_walk(self) -> None:
+        """The walk gait needs the robot in WALK; switch once (throttled) if it is not."""
+        if self._state_name == "WALK":
+            return
+        now = time.monotonic()
+        if now - self._last_walk_t < 2.0:
+            time.sleep(0.1)
+            return
+        self._last_walk_t = now
+        walk_fn = getattr(self._client, "walk", None)
+        if callable(walk_fn):
+            try:
+                walk_fn(show_progress=False)
+                print(f"[real] 状态 {self._state_name or '?'} -> WALK 后开始行走", flush=True)
+            except Exception as exc:
+                self.last_error = f"walk: {exc}"
+            time.sleep(0.2)
+
+    def _shape_linear(self, vx: float, vy: float) -> Tuple[float, float]:
+        """Lift a non-zero but too-slow translation command up to min_linear (keeps direction)."""
+        mag = math.hypot(vx, vy)
+        if mag <= 1e-6 or mag >= self.min_linear:
+            return vx, vy
+        k = self.min_linear / mag
+        return (max(-self.max_vx, min(self.max_vx, vx * k)),
+                max(-self.max_vy, min(self.max_vy, vy * k)))
+
     def _send_chunk(self, vx: float, vy: float, wz: float, duration: float) -> None:
+        vx, vy = self._shape_linear(vx, vy)
         self._client.velocity_sequence(
             [(float(vx), float(vy), float(wz), float(duration))],
             gait="walk",

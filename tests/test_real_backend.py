@@ -17,20 +17,27 @@ class FakeClient:
     instances = []
     raw_pose = [1.0, 2.0, 0.5]
     raw_vel = [0.2, 0.0, 0.0]
+    state_override = None
 
     def __init__(self, addr):
         self.addr = addr
         self.calls = []
         self.closed = False
         self.safety = False
+        self.walked = 0
         FakeClient.instances.append(self)
 
     def enable_safety_ready(self):
         self.safety = True
 
+    def walk(self, show_progress=True):
+        self.walked += 1
+        type(self).state_override = "WALK"
+
     def get_state(self):
         x, y, yaw = type(self).raw_pose
-        return FakeState([x, y, 0.31], [0.0, 0.0, yaw], list(type(self).raw_vel))
+        return FakeState([x, y, 0.31], [0.0, 0.0, yaw], list(type(self).raw_vel),
+                         state=type(self).state_override or "WALK")
 
     def velocity_sequence(self, seq, gait="walk", speed_ratio=None, stand_down_after=True, show_progress=True):
         self.calls.append({"seq": [tuple(v) for v in seq], "gait": gait, "speed_ratio": speed_ratio,
@@ -46,6 +53,7 @@ def fake_sdk(monkeypatch):
     FakeClient.instances = []
     FakeClient.raw_pose = [1.0, 2.0, 0.5]
     FakeClient.raw_vel = [0.2, 0.0, 0.0]
+    FakeClient.state_override = None
     mod = types.ModuleType("dobot_quad")
     mod.RobotClient = FakeClient
     monkeypatch.setitem(sys.modules, "dobot_quad", mod)
@@ -98,5 +106,25 @@ def test_real_backend_read_only_never_sends_motion(fake_sdk):
         assert fake_sdk.instances[0].calls == []
         assert r.status()["motion_enabled"] is False
         assert r.pose() == pytest.approx((0.0, 0.0, 0.0), abs=1e-6)
+    finally:
+        r.close()
+
+
+def test_slow_command_lifted_and_ready_state_gets_walk_first(fake_sdk):
+    from patrol.real_backend import RealQuadruped
+
+    fake_sdk.state_override = "READY"
+    r = RealQuadruped("robot:50051", speed_ratio=70, chunk_s=0.05, cmd_timeout_s=0.2)
+    try:
+        client = fake_sdk.instances[0]
+        assert r.status()["state"] == "READY"
+        r.set_command(0.1, 0.0, 0.0)   # below the RL gait stepping threshold
+        time.sleep(0.35)
+        assert client.walked >= 1, "must switch READY -> WALK before sending motion"
+        moving = [c for c in client.calls if abs(c["seq"][0][0]) > 1e-6]
+        assert moving, "expected a motion chunk"
+        last = moving[-1]
+        assert last["seq"][0][0] == pytest.approx(0.30, abs=1e-6)   # lifted to min_linear
+        assert last["speed_ratio"] == 70
     finally:
         r.close()
