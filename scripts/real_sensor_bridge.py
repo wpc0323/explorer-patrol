@@ -136,23 +136,25 @@ def main() -> int:
                 self.convert = pointcloud2_to_xyz
                 self.ready = True
                 self.get_logger().info("subscribed as sensor_msgs/PointCloud2 (best_effort + reliable)")
-            elif any("CustomMsg" in t for t in types):
+            elif any("CustomMsg" in t or "LivoxPointcloud" in t or t.startswith("custom_msg") for t in types):
                 cls = None
-                for mod in ("livox_ros_driver2.msg", "livox_ros_driver.msg"):
+                for mod, name in (("custom_msg.msg", "LivoxPointcloud"),
+                                  ("livox_ros_driver2.msg", "CustomMsg"),
+                                  ("livox_ros_driver.msg", "CustomMsg")):
                     try:
-                        cls = __import__(mod, fromlist=["CustomMsg"]).CustomMsg
+                        cls = getattr(__import__(mod, fromlist=[name]), name)
                         break
                     except Exception:
                         continue
                 if cls is None:
-                    self.get_logger().error("topic is Livox CustomMsg but neither livox_ros_driver2 nor livox_ros_driver is importable")
+                    self.get_logger().error(f"custom pointcloud type {types} but its python module is not importable")
                     self.ready = True
                     return
                 self.subs.append(self.create_subscription(cls, args.topic, self._cb_custom, qos_profile_sensor_data))
                 self.subs.append(self.create_subscription(cls, args.topic, self._cb_custom, 10))
                 self.convert = livox_custom_to_xyz
                 self.ready = True
-                self.get_logger().info(f"subscribed as Livox CustomMsg ({cls.__module__})")
+                self.get_logger().info(f"subscribed as {cls.__module__}.{cls.__name__}")
             else:
                 self.get_logger().error(f"unsupported topic type(s): {types}")
                 self.ready = True
