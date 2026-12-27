@@ -168,7 +168,8 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 #    scp explorer-patrol-linux.zip robot@192.168.1.20:~/
 #    unzip -o explorer-patrol-linux.zip -d ~/explorer-patrol-linux
 
-# 3) 先只读运行（只显示位姿/状态，绝不下发运动指令）
+# 3) 先只读运行（只显示位姿/状态，绝不下发运动指令）；不传 --map 时从空白未知地图启动，
+#    不会加载仿真 demo_map（真实环境必须先建图，保存后用 --map maps/<name>.yaml 启动）
 cd ~/explorer-patrol-linux/explorer-patrol
 ~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser --read-only
 #    Windows 浏览器打开 http://192.168.1.20:8765/ ，能看到机械狗位姿箭头与状态
@@ -233,7 +234,7 @@ explorer-patrol/
 - 移动障碍物由脚本驱动、几何为 mocap 圆柱；动态避障目前是「当前障碍位置画禁行圆 A* 绕行 + 近距停车等待 + 影子 rollout 兜底」，不含对障碍物未来轨迹的预测（真机感知有延迟时需再加预测/速度障碍法）。
 - 标定遵循旧 `annotate_waypoints.py` 的顺序追加模型（撤销/清空/重载）；不支持把点插到序列中间或拖动改位置。
 - 建图目前只覆盖演示场地 8 m×8 m 范围，位姿是仿真真值（无漂移），没有回环检测；保存的新地图需重启加 `--map maps/<name>.yaml` 生效（不做热切换）；动态障碍在建图时被忽略。
-- 真机模式：自动前往默认关闭（需地图与真实场地一致后加 `--allow-goto`）；真机建图/动态红点尚未接入真实深度/激光数据流；`RealQuadruped` 假定 `velocity_sequence` 为阻塞调用（分块下发），上机前需核对本机 SDK 版本源码并做低速点动验证；SDK `pos_body/ori_body` 的坐标系/漂移需现场标定。
+- 真机模式：不传 `--map` 时用空白未知地图启动（**不会**默认加载仿真 demo_map），未知环境必须先建图；自动前往默认关闭（地图与真实场地一致后加 `--allow-goto`）；真机建图/动态红点尚未接入真实深度/激光数据流（下一步用 `dog_deps/` 里的 DDS 中间件订阅 `camera2/image_depth` 接入我们自己的 `MappingSession`/感知）；`RealQuadruped` 假定 `velocity_sequence` 为阻塞调用（已核对本机 SDK `execute` 为流式阻塞到 `is_final`，成立）；SDK `pos_body/ori_body` 的坐标系/漂移需现场标定。
 - 速度标定基于官方 ONNX 策略在当前模型上的实测，换策略/换模型需要重新标 `patrol/navigator.py` 顶部常量。
 
 ## 致谢与许可

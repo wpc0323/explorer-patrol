@@ -33,7 +33,6 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from patrol.annotation import AnnotationSession  # noqa: E402
-from patrol.config import DEFAULT_MAP_YAML, DEFAULT_WAYPOINTS_YAML  # noqa: E402
 from patrol.gridmap import OccupancyMap  # noqa: E402
 from patrol.mapping import MappingSession  # noqa: E402
 from patrol.navigator import Navigator  # noqa: E402
@@ -68,8 +67,10 @@ class RealFov:
 def main() -> int:
     ap = argparse.ArgumentParser(description="explorer-patrol REAL robot mode (body SDK only)")
     ap.add_argument("--robot", default="192.168.5.2:50051", help="官方本体控制 gRPC 地址")
-    ap.add_argument("--map", default=str(DEFAULT_MAP_YAML))
-    ap.add_argument("--waypoints", default=str(DEFAULT_WAYPOINTS_YAML))
+    ap.add_argument("--map", default=None,
+                    help="我们自己建图保存的地图 yaml；不传则从空白未知地图启动（先建图，不能标定/前往）")
+    ap.add_argument("--waypoints", default=None,
+                    help="标定点文件；默认 --map 同名 .yaml 旁的 waypoints.yaml 或 maps/real_waypoints.yaml")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--speed", type=float, default=0.12, help="巡航速度 m/s（真机建议 0.10~0.20）")
@@ -82,8 +83,24 @@ def main() -> int:
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
 
-    omap = OccupancyMap.load(args.map)
-    session = AnnotationSession(omap, args.waypoints)
+    if args.map:
+        omap = OccupancyMap.load(args.map)
+        waypoints_path = args.waypoints or str(Path(args.map).with_name("real_waypoints.yaml"))
+        print(f"[real] 加载我们自己的地图: {args.map}")
+    else:
+        # Never fall back to the simulation demo map on the real robot: start from a
+        # blank unknown grid so nothing can be annotated/navigated until a real map
+        # has been built by our own mapping session.
+        import numpy as np
+        from patrol.arena import MAP_ORIGIN, MAP_RESOLUTION, MAP_SIZE
+
+        n = int(round(MAP_SIZE / MAP_RESOLUTION))
+        omap = OccupancyMap(occ=np.zeros((n, n), dtype=bool), unknown=np.ones((n, n), dtype=bool),
+                            resolution=MAP_RESOLUTION, origin=MAP_ORIGIN)
+        waypoints_path = args.waypoints or str(ROOT / "maps" / "real_waypoints.yaml")
+        print("[real] 未指定 --map：以空白未知地图启动（不再加载仿真 demo_map）；请先建图，"
+              "保存后用 --map maps/<name>.yaml 启动")
+    session = AnnotationSession(omap, waypoints_path)
     mapping = MappingSession()
 
     print(f"[real] 连接本体 SDK: {args.robot} ...", flush=True)
