@@ -51,6 +51,21 @@ def test_pointcloud2_binary_parser():
     assert xyz[1] == pytest.approx([3.0, 4.0, 0.2], abs=1e-5)
 
 
+def test_livox_custom_msg_parser_and_unit_autodetect():
+    from types import SimpleNamespace
+    from scripts.real_sensor_bridge import livox_custom_to_xyz
+
+    mm = SimpleNamespace(points=[SimpleNamespace(x=1000.0, y=0.0, z=100.0),
+                                 SimpleNamespace(x=0.0, y=0.0, z=0.0)])
+    xyz = livox_custom_to_xyz(mm)
+    assert xyz.shape == (1, 3)
+    assert xyz[0] == pytest.approx([1.0, 0.0, 0.1], abs=1e-6)   # mm -> m auto-converted
+    metres = SimpleNamespace(points=[SimpleNamespace(x=2000.0 / 1000.0, y=0.0, z=0.1)])
+    assert livox_custom_to_xyz(metres)[0] == pytest.approx([2.0, 0.0, 0.1], abs=1e-6)
+    huge = SimpleNamespace(points=[SimpleNamespace(x=2500.0, y=1500.0, z=300.0)])
+    assert livox_custom_to_xyz(huge)[0] == pytest.approx([2.5, 1.5, 0.3], abs=1e-6)
+
+
 def test_lidar_mount_tf_maps_laser_frame_to_base():
     rot = _rot_matrix(LASER_TF["roll"], LASER_TF["pitch"], LASER_TF["yaw"])
     target_base = np.array([2.0, 0.0, 0.10])
