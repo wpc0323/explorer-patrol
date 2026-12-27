@@ -22,8 +22,12 @@ import re
 import threading
 from typing import Dict, List, Optional, Tuple
 
-import mujoco
 import numpy as np
+
+try:  # optional: the real-robot venv only needs numpy for the web/nav stack
+    import mujoco
+except Exception:  # pragma: no cover
+    mujoco = None
 
 from .arena import MAP_ORIGIN, MAP_RESOLUTION, MAP_SIZE
 from .config import MAPS_DIR
@@ -98,8 +102,10 @@ class MappingSession:
                     self.seen[r, c] = True
 
     # ------------------------------------------------------------ scanning
-    def scan(self, robot, model: mujoco.MjModel, data: mujoco.MjData) -> bool:
+    def scan(self, robot, model, data) -> bool:
         """Integrate one 360-degree virtual lidar frame at the current robot pose."""
+        if mujoco is None:
+            raise RuntimeError("MappingSession.scan 需要 MuJoCo 仿真环境；真机建图待接入真实深度/激光传感器")
         x, y, yaw = robot.pose()
         pnt0 = np.array([x, y, LIDAR_HEIGHT_M], dtype=np.float64)
         with self.lock:

@@ -79,6 +79,22 @@ def test_astar_avoid_can_still_leave_obstacle_halo(omap):
     assert pts is not None and len(pts) >= 2
 
 
+def test_clearance_fallback_when_scipy_missing(monkeypatch, omap):
+    import patrol.gridmap as gm
+
+    ref = make_demo_map().clearance.copy()
+    monkeypatch.setattr(gm, "distance_transform_edt", None)
+    m = make_demo_map()
+    fb = m.clearance
+    assert fb.shape == ref.shape
+    assert (fb[omap.occ] == 0).all()
+    mask = ref > 0.2
+    rel = abs(fb[mask] - ref[mask]) / ref[mask]
+    assert float(rel.mean()) < 0.12          # chamfer fallback is close to exact EDT
+    assert m.is_free(0.0, 0.0, radius=0.30)
+    assert not m.is_free(1.9, 0.8, radius=0.30)
+
+
 def test_astar_unreachable_when_walled_in(omap):
     # a point strictly inside the left pillar cannot be reached
     assert omap.astar((0.0, 0.0), (-2.6, -2.2), radius=ROBOT_RADIUS) is None

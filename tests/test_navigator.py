@@ -45,6 +45,37 @@ def test_goto_point_plans_and_drives(omap):
     assert robot.stopped is False and robot.cmd[0] > 0.0
 
 
+def test_reject_goto_when_disabled(omap):
+    from patrol.waypoints import Waypoint
+
+    nav = Navigator(omap, goto_enabled=False)
+    robot = FakeRobot(0.0, 0.0, 0.0)
+    nav.request_goto_point(2.0, 0.0)
+    snap = nav.snapshot()
+    assert snap["status"] == "failed" and "禁用" in snap["message"]
+    assert snap["last_result"]["ok"] is False
+    nav.update(robot, [], 0.02)
+    assert robot.cmd == (0.0, 0.0, 0.0)
+    nav.request_goto_waypoint(Waypoint("W1", "北侧通道", 2.6, 2.8))
+    assert "禁用" in nav.snapshot()["message"]
+
+
+def test_real_units_commands_are_physical(omap):
+    nav = Navigator(omap, real_units=True, speed=0.15)
+    robot = FakeRobot(0.0, 0.0, 0.0)
+    nav.request_goto_point(2.0, 0.0)
+    nav.update(robot, [], 0.02)
+    assert robot.cmd[0] == pytest.approx(0.15, abs=0.02)   # m/s directly
+    assert robot.cmd[1] == 0.0
+
+    nav = Navigator(omap, real_units=True, speed=0.15, turn_cmd=0.4)
+    robot = FakeRobot(0.0, 0.0, 0.0)
+    nav.request_goto_point(0.0, -2.0)   # straight south -> 90 deg heading error -> rotate in place
+    nav.update(robot, [], 0.02)
+    assert robot.cmd[0] == 0.0
+    assert abs(robot.cmd[2]) == pytest.approx(0.4, abs=1e-6)
+
+
 def test_obstacle_makes_robot_wait_then_resume(omap):
     nav = Navigator(omap)
     robot = FakeRobot(0.0, 0.0, 0.0)

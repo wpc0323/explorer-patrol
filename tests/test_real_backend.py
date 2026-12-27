@@ -1,0 +1,102 @@
+import sys
+import time
+import types
+from types import SimpleNamespace
+
+import pytest
+
+
+class FakeState:
+    def __init__(self, pos, ori, vel, state="WALK"):
+        self.success = True
+        self.current_state = state
+        self.robot_state = SimpleNamespace(pos_body=list(pos), ori_body=list(ori), vel_body=list(vel))
+
+
+class FakeClient:
+    instances = []
+    raw_pose = [1.0, 2.0, 0.5]
+    raw_vel = [0.2, 0.0, 0.0]
+
+    def __init__(self, addr):
+        self.addr = addr
+        self.calls = []
+        self.closed = False
+        self.safety = False
+        FakeClient.instances.append(self)
+
+    def enable_safety_ready(self):
+        self.safety = True
+
+    def get_state(self):
+        x, y, yaw = type(self).raw_pose
+        return FakeState([x, y, 0.31], [0.0, 0.0, yaw], list(type(self).raw_vel))
+
+    def velocity_sequence(self, seq, gait="walk", speed_ratio=None, stand_down_after=True, show_progress=True):
+        self.calls.append({"seq": [tuple(v) for v in seq], "gait": gait, "speed_ratio": speed_ratio,
+                           "stand_down_after": stand_down_after, "show_progress": show_progress})
+        time.sleep(0.005)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture()
+def fake_sdk(monkeypatch):
+    FakeClient.instances = []
+    FakeClient.raw_pose = [1.0, 2.0, 0.5]
+    FakeClient.raw_vel = [0.2, 0.0, 0.0]
+    mod = types.ModuleType("dobot_quad")
+    mod.RobotClient = FakeClient
+    monkeypatch.setitem(sys.modules, "dobot_quad", mod)
+    return FakeClient
+
+
+def test_real_backend_pose_offset_velocity_and_command(fake_sdk):
+    from patrol.real_backend import RealQuadruped
+
+    r = RealQuadruped("robot:50051", speed_ratio=30, chunk_s=0.05, cmd_timeout_s=0.2)
+    try:
+        assert r.status()["connected"] is True and r.status()["state"] == "WALK"
+        # initial SDK pose is subtracted -> our map origin
+        assert r.pose() == pytest.approx((0.0, 0.0, 0.0), abs=1e-6)
+        client = fake_sdk.instances[0]
+        assert client.safety is True
+
+        fake_sdk.raw_pose = [1.5, 2.0, 0.5]
+        time.sleep(0.2)
+        assert r.pose()[:2] == pytest.approx((0.5, 0.0), abs=1e-3)
+        vx, vy = r.velocity_world()
+        assert vx == pytest.approx(0.2, abs=0.05) and abs(vy) < 0.05
+
+        r.set_command(5.0, -5.0, 9.0)  # clamped to safe limits
+        time.sleep(0.3)
+        moving = [c for c in client.calls if abs(c["seq"][0][0]) > 1e-6]
+        assert moving, "expected a velocity_sequence call"
+        last = moving[-1]
+        assert last["seq"][0][:3] == pytest.approx((0.35, -0.30, 0.6), abs=1e-6)
+        assert last["seq"][0][3] == pytest.approx(0.05)
+        assert last["gait"] == "walk" and last["speed_ratio"] == 30
+        assert last["stand_down_after"] is False and last["show_progress"] is False
+
+        r.stop()
+        time.sleep(0.35)
+        zeros = [c for c in client.calls if abs(c["seq"][0][0]) < 1e-9]
+        assert zeros and zeros[-1]["stand_down_after"] is False
+    finally:
+        r.close()
+    assert fake_sdk.instances[0].closed is True
+
+
+def test_real_backend_read_only_never_sends_motion(fake_sdk):
+    from patrol.real_backend import RealQuadruped
+
+    r = RealQuadruped("robot:50051", motion_enabled=False)
+    try:
+        r.set_command(0.2, 0.0, 0.0)
+        time.sleep(0.25)
+        assert fake_sdk.instances[0].calls == []
+        assert r.status()["motion_enabled"] is False
+        assert r.pose() == pytest.approx((0.0, 0.0, 0.0), abs=1e-6)
+    finally:
+        r.close()

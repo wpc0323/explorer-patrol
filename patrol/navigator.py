@@ -72,7 +72,9 @@ class Navigator:
                  extra: float = PATH_PADDING, speed: float = DEFAULT_SPEED,
                  arrive_radius: float = ARRIVE_RADIUS, obstacle_stop_dist: float = 0.85,
                  guard=None, detour_circle_r: float = 0.78, path_block_dist: float = 0.72,
-                 detour_replan_interval: float = 0.7):
+                 detour_replan_interval: float = 0.7, goto_enabled: bool = True,
+                 real_units: bool = False, turn_cmd: Optional[float] = None,
+                 steer_cmd: Optional[float] = None):
         self.omap = omap
         self.radius = radius
         self.extra = extra
@@ -88,6 +90,16 @@ class Navigator:
         self.detour_replan_interval = detour_replan_interval
         # optional predictive rollout safety guard (patrol.safety.QuadrupedSafetyGuard)
         self.guard = guard
+        self.goto_enabled = bool(goto_enabled)
+        # real_units=True: commands are physical m/s & rad/s (real-robot backend);
+        # False: commands are calibrated for the MuJoCo ONNX policy.
+        self.real_units = bool(real_units)
+        if real_units:
+            self.turn_cmd = 0.50 if turn_cmd is None else float(turn_cmd)
+            self.steer_cmd = 0.35 if steer_cmd is None else float(steer_cmd)
+        else:
+            self.turn_cmd = TURN_CMD if turn_cmd is None else float(turn_cmd)
+            self.steer_cmd = STEER_CMD if steer_cmd is None else float(steer_cmd)
 
         self._lock = threading.RLock()
         self._pending: Optional[Dict] = None   # {"type": "goto"|"stop", ...}
@@ -127,15 +139,33 @@ class Navigator:
         robot.set_command(vx, vy, wz)
 
     # ------------------------------------------------------------ web API side
+    def _reject_goto(self, target: Target) -> None:
+        reason = "真机模式默认禁用自动前往（请先用建图模式手动遥控，确认地图与真实场地一致后加 --allow-goto 开启）"
+        self.status = "failed"
+        self.message = reason
+        self.target = target
+        self.path = []
+        self._mission_active = False
+        self._detour_active = False
+        self.last_result = {"ok": False, "reason": reason, "target": target.to_dict()}
+        self.history.append({"time": time.strftime("%H:%M:%S"), "event": "failed", "detail": reason})
+
     def request_goto_point(self, x: float, y: float) -> int:
         with self._lock:
             self.revision += 1
+            if not self.goto_enabled:
+                self._reject_goto(Target(kind="point", x=float(x), y=float(y)))
+                return self.revision
             self._pending = {"type": "goto", "kind": "point", "x": float(x), "y": float(y)}
             return self.revision
 
     def request_goto_waypoint(self, wp: Waypoint) -> int:
         with self._lock:
             self.revision += 1
+            if not self.goto_enabled:
+                self._reject_goto(Target(kind="waypoint", x=float(wp.x), y=float(wp.y),
+                                          name=wp.name, label=wp.label))
+                return self.revision
             self._pending = {"type": "goto", "kind": "waypoint", "x": float(wp.x), "y": float(wp.y),
                              "name": wp.name, "label": wp.label}
             return self.revision
@@ -424,14 +454,17 @@ class Navigator:
         err = wrap_angle(heading - pose[2])
 
         if abs(err) > TURN_MIN_ERR:
-            cmd = (0.0, 0.0, math.copysign(TURN_CMD, err))
+            cmd = (0.0, 0.0, math.copysign(self.turn_cmd, err))
         else:
-            # slow down near the goal a little (keeps above the policy dead-zone)
+            # slow down near the goal a little
             v = self.speed
             if dist_goal < 0.7:
-                v = max(0.20, self.speed * 0.7)
-            vx = speed_to_cmd(v) * max(0.55, math.cos(err))
-            wz = 0.0 if abs(err) < TURN_DRIVE_ERR else math.copysign(STEER_CMD, err)
+                if self.real_units:
+                    v = max(0.08, self.speed * 0.6)
+                else:
+                    v = max(0.20, self.speed * 0.7)
+            vx = (v if self.real_units else speed_to_cmd(v)) * max(0.55, math.cos(err))
+            wz = 0.0 if abs(err) < TURN_DRIVE_ERR else math.copysign(self.steer_cmd, err)
             cmd = (vx, 0.0, wz)
         self._last_cmd = cmd
         self._send_command(robot, cmd)

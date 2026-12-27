@@ -10,11 +10,41 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 import yaml
-from scipy.ndimage import distance_transform_edt
+
+try:  # scipy is optional: the real-robot venv only guarantees numpy
+    from scipy.ndimage import distance_transform_edt
+except Exception:  # pragma: no cover - exercised by the fallback unit test
+    distance_transform_edt = None
 
 from .arena import DynamicObstacle, Box, MAP_ORIGIN, MAP_RESOLUTION, MAP_SIZE, STATIC_BOXES
 
 Point = Tuple[float, float]
+
+
+def _edt_fallback(blocked: np.ndarray) -> np.ndarray:
+    """8-connected chamfer distance (in cells) to the nearest blocked cell (Dijkstra)."""
+    h, w = blocked.shape
+    dist = np.full((h, w), np.inf, dtype=np.float32)
+    heap: list = []
+    for r, c in np.argwhere(blocked):
+        dist[r, c] = 0.0
+        heap.append((0.0, int(r), int(c)))
+    heapq.heapify(heap)
+    diag = math.sqrt(2.0)
+    neighbours = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+                  (-1, -1, diag), (-1, 1, diag), (1, -1, diag), (1, 1, diag)]
+    while heap:
+        d, r, c = heapq.heappop(heap)
+        if d > dist[r, c] + 1e-6:
+            continue
+        for dr, dc, cost in neighbours:
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < h and 0 <= nc < w:
+                nd = d + cost
+                if nd < dist[nr, nc] - 1e-6:
+                    dist[nr, nc] = nd
+                    heapq.heappush(heap, (nd, nr, nc))
+    return dist
 
 
 def make_demo_map(
@@ -114,7 +144,10 @@ class OccupancyMap:
         """Distance (m) from each cell centre to the nearest occupied cell surface."""
         if self._clearance is None:
             blocked = self.occ | self.unknown
-            edt = distance_transform_edt(~blocked) * self.resolution
+            if distance_transform_edt is not None:
+                edt = distance_transform_edt(~blocked) * self.resolution
+            else:
+                edt = _edt_fallback(blocked).astype(np.float64) * self.resolution
             self._clearance = np.maximum(edt - 0.5 * self.resolution, 0.0)
         return self._clearance
 

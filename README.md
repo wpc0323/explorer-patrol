@@ -17,7 +17,8 @@ DOBOT Explorer 四足机器人的**动态标点导航**项目（仿真 + 局域�
 | **标定工具**（按旧仓库 `annotate_waypoints.py` 完整移植） | ✅ 仿真完成 | 膨胀禁区粉色图层 + 世界网格；点击顺序加点、安全格吸附（`snap_radius=0.12`）；每步 A* 连通 + 闭环校验并画出 A* 路径；自动分类 `start / turn / pass`（默认转角阈值 30°）、显示转角与净距；标签唯一性校验；撤销(Z)/清空(C)/保存(S) 快捷键；保存写入 YAML + `.audit.json` 并锁定草稿，可「重新载入已保存」继续编辑 |
 | **手动建图（建图模式）**（按旧仓库 Gazebo 建图流程在本项目内重写） | ✅ 仿真完成 | 顶栏「建图模式」：WASD/方向键（或屏幕方向按钮）手动遥控四足，Q/E 横移、空格急停；机器人顶部虚拟 360° 激光（181 线/6 m/8 Hz）实时扫图，按 log-odds 累积成占据栅格（空闲/障碍/未知，动态行人按透明忽略，机身足迹扫为空闲）；网页实时显示增量地图、轨迹与覆盖率；可保存为 ROS 格式 `maps/<name>.pgm/.yaml`，重启加 `--map maps/<name>.yaml` 即可用新图标定和导航 |
 | **S5 前哨** 真狗探测包 | ✅ 脚本/清单就绪，待上机 | `scripts/probe/`：只读探测高层 SDK 位姿、低层 DDS 深度流、MID-360 取数路线 |
-| 真狗适配（定位/导航/深度实车） | ⏳ 待探测结论 | 见 `scripts/probe/README.md` |
+| **实机模式**（`scripts/run_real.py` + `patrol/real_backend.py`） | ✅ 代码完成，待在狗上验证 | 只使用官方本体 SDK `dobot_quad`（gRPC `192.168.5.2:50051`）：`get_state()` 读位姿、`velocity_sequence` 分块下发速度；**不使用**官方导航服务(50052)/官方地图/ROS 栈。我们自己的网页、标定、A*、导航、动态绕行全部复用。默认 `--read-only` 只读位姿、默认禁用自动前往（`--allow-goto` 才开）；真机建图/红点待接深度或激光数据流 |
+| 真狗建图/感知实车 | ⏳ 待传感器链路 | 位姿+遥控链路先用本体 SDK 跑通；深度 DDS / MID-360 数据再接入我们自己的 `MappingSession`/感知 |
 
 ## 快速开始
 
@@ -154,15 +155,46 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 | POST | `/api/annotate/save` / `reload` | 校验并保存（写 YAML + 审计 JSON 并锁定）/ 重新载入已保存并解锁 |
 | POST | `/api/shutdown` | 停止服务 |
 
+## 真机模式（在机械狗 Ubuntu 上运行本项目）
+
+前置：机械狗 Orin 上的 Ubuntu（`robot@192.168.1.20`，Python 3.10 aarch64）已经自带 `/opt/ros/humble` 与官方 `~/wrc_sdk`（其中有本体 SDK `dobot_quad` 的 venv）。**我们不调用官方 `dobot_nav` / 50052 / `~/maps`**，只把 `~/wrc_sdk/venv` 当作「能 import `dobot_quad` 的 Python 环境」。
+
+```bash
+# 1) 给 SDK venv 离线补一个 numpy（从狗上已有的 vision wheels 安装；项目不再依赖 scipy/mujoco）
+~/wrc_sdk/venv/bin/python3 -m pip install --no-index --find-links ~/explorer-vision/wheels numpy==1.26.4
+~/wrc_sdk/venv/bin/python3 -c "import numpy, grpc, dobot_quad, yaml; print('deps ok', numpy.__version__)"
+
+# 2) 把本项目放到狗上（比如 ~/explorer-patrol-linux/explorer-patrol），Windows 端传文件：
+#    scp explorer-patrol-linux.zip robot@192.168.1.20:~/
+#    unzip -o explorer-patrol-linux.zip -d ~/explorer-patrol-linux
+
+# 3) 先只读运行（只显示位姿/状态，绝不下发运动指令）
+cd ~/explorer-patrol-linux/explorer-patrol
+~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser --read-only
+#    Windows 浏览器打开 http://192.168.1.20:8765/ ，能看到机械狗位姿箭头与状态
+
+# 4) 低速运动（先确认狗在 WALK 站稳、周围 2 m 空旷、遥控器 LT+B 就绪）
+~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser --speed 0.12 --speed-ratio 30
+#    在网页「建图模式」里用 WASD / 方向按钮点动（同样 0.6 s 看门狗，松手即停）
+```
+
+说明：
+- `patrol/real_backend.py::RealQuadruped` 启动时把 SDK 初始 `pos_body/ori_body` 归零到我们地图原点；后台线程约 10 Hz 读 `get_state()`，把最新速度指令按 0.25 s 的 `velocity_sequence(..., stand_down_after=False)` 分块下发；命令超过 0.6 s 未更新就发零速度块原地站立；速度限幅 vx ±0.35 m/s、vy ±0.30 m/s、wz ±0.6 rad/s。
+- `Navigator(real_units=True)` 直接用物理单位（m/s、rad/s）下指令；`goto_enabled=False` 时所有「前往」请求直接拒绝并提示（因为当前加载的地图必须先和真实场地一致）。
+- 真机模式下**建图模式 = 手动遥控 + 位姿显示**；`MappingSession` 的真机扫描（深度/激光数字流）尚未接入——等确认传感器链路后，把真实扫描喂给同一套 `MappingSession` 即可，不需要改网页协议。
+- 真机模式只依赖 `numpy / PyYAML / grpcio / dobot_quad`，不会 import `mujoco / onnxruntime / scipy`（`gridmap` 在无 scipy 时自动用内置 Dijkstra 距离变换）。
+
 ## 自动测试
 
 ```bash
 python -m pytest -q tests
-# 47 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/校验、标定会话（吸附/转角分类/
-# 撤销清空/保存格式与审计/锁定与重载/标签冲突）、手动建图（单帧扫图/动态障碍透明/多帧成图并
-# 保存重载/A* 可用/清空/保存校验）、深度感知检测/跟踪/遮挡/离开视野淡出消失、
-# 导航状态机/动态障碍绕行与停车/到达/立即停止、影子 rollout 安全防护（安全放行/危险降速停车/
-# 介入段计数）、带防护的仿真端到端绕墙进左房间 + 停车、单页 HTTP 全部接口（含建图/遥控）。
+# 52 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/校验/无 scipy 距离变换回退、
+# 标定会话（吸附/转角分类/撤销清空/保存格式与审计/锁定与重载/标签冲突）、
+# 手动建图（单帧扫图/动态障碍透明/多帧成图并保存重载/A* 可用/清空/保存校验）、
+# 深度感知检测/跟踪/遮挡/离开视野淡出消失、导航状态机/动态障碍绕行与停车/到达/立即停止、
+# 影子 rollout 安全防护（安全放行/危险降速停车/介入段计数）、带防护的仿真端到端绕墙进左房间 +
+# 停车、真机后端（假 SDK：位姿归零/速度限幅与看门狗/只读模式不发指令/真机单位导航/禁用自动前往）、
+# 单页 HTTP 全部接口（含建图/遥控）。
 ```
 
 ## 目录结构
@@ -181,13 +213,15 @@ explorer-patrol/
 │  ├─ perception.py        深度相机射线感知 + 红点跟踪/消失 + 视野扇形
 │  ├─ mapping.py           手动建图会话：360° 虚拟激光 + log-odds 占据栅格 + 保存 pgm/yaml
 │  ├─ safety.py            影子 rollout 预测式安全防护（四足版 RolloutSafetyGuard）
-│  ├─ navigator.py         任务状态机 + 纯追踪 + 动态绕行/停车 + 防护接入 + 停止
+│  ├─ real_backend.py      真机后端：dobot_quad 本体 SDK 读位姿 + 分块 velocity_sequence
+│  ├─ navigator.py         任务状态机 + 纯追踪 + 动态绕行/停车 + 防护接入 + 真机单位/禁用前往
 │  └─ server.py            HTTP 服务与 API
 ├─ web/                    control.html（合并单页）/ common.js / style.css
 ├─ maps/                   demo_map.pgm|yaml、waypoints.yaml
 ├─ scripts/
 │  ├─ make_demo_map.py
-│  ├─ run_server.py
+│  ├─ run_server.py        仿真模式（MuJoCo + ONNX）
+│  ├─ run_real.py          真机模式（本体 SDK，无 MuJoCo）
 │  └─ probe/               真狗探测脚本、清单、结果模板
 └─ tests/
 ```
@@ -199,6 +233,7 @@ explorer-patrol/
 - 移动障碍物由脚本驱动、几何为 mocap 圆柱；动态避障目前是「当前障碍位置画禁行圆 A* 绕行 + 近距停车等待 + 影子 rollout 兜底」，不含对障碍物未来轨迹的预测（真机感知有延迟时需再加预测/速度障碍法）。
 - 标定遵循旧 `annotate_waypoints.py` 的顺序追加模型（撤销/清空/重载）；不支持把点插到序列中间或拖动改位置。
 - 建图目前只覆盖演示场地 8 m×8 m 范围，位姿是仿真真值（无漂移），没有回环检测；保存的新地图需重启加 `--map maps/<name>.yaml` 生效（不做热切换）；动态障碍在建图时被忽略。
+- 真机模式：自动前往默认关闭（需地图与真实场地一致后加 `--allow-goto`）；真机建图/动态红点尚未接入真实深度/激光数据流；`RealQuadruped` 假定 `velocity_sequence` 为阻塞调用（分块下发），上机前需核对本机 SDK 版本源码并做低速点动验证；SDK `pos_body/ori_body` 的坐标系/漂移需现场标定。
 - 速度标定基于官方 ONNX 策略在当前模型上的实测，换策略/换模型需要重新标 `patrol/navigator.py` 顶部常量。
 
 ## 致谢与许可
