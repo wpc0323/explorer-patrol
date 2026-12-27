@@ -76,6 +76,78 @@ def test_real_units_commands_are_physical(omap):
     assert abs(robot.cmd[2]) == pytest.approx(0.4, abs=1e-6)
 
 
+def test_mission_queue_visits_in_order_then_stops(omap):
+    from patrol.waypoints import Waypoint
+
+    nav = Navigator(omap)
+    robot = FakeRobot(0.0, 0.0, 0.0)
+    wps = [Waypoint("A", "A点", 1.0, 0.0), Waypoint("B", "B点", 1.0, 1.0)]
+    nav.request_mission(wps, loop=False)
+    nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "running" and snap["target"]["name"] == "A"
+    assert snap["mission"]["total"] == 2 and snap["mission"]["index"] == 0
+    assert snap["mission"]["loop"] is False and snap["mission"]["active"] is True
+
+    # arrive at A -> mission automatically moves on to B
+    tx, ty = snap["target"]["x"], snap["target"]["y"]
+    robot._pose = (tx, ty, 0.0)
+    robot.sim_time = 10.0
+    nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "running" and snap["target"]["name"] == "B"
+    assert snap["mission"]["index"] == 1 and snap["mission"]["completed_legs"] == 1
+    nav.update(robot, [], 0.02)   # next tick drives toward B
+    assert robot.stopped is False
+
+    # arrive at B -> mission completes and robot stays stopped
+    tx, ty = snap["target"]["x"], snap["target"]["y"]
+    robot._pose = (tx, ty, 0.0)
+    robot.sim_time = 20.0
+    nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "arrived"
+    assert snap["last_result"]["ok"] is True
+    assert snap["last_result"]["n_targets"] == 2 and snap["last_result"]["completed_legs"] == 2
+    assert snap["mission"]["active"] is False
+    assert robot.stopped is True
+
+
+def test_mission_loop_cycles_until_stopped(omap):
+    from patrol.waypoints import Waypoint
+
+    nav = Navigator(omap)
+    robot = FakeRobot(0.0, 0.0, 0.0)
+    wps = [Waypoint("A", "A点", 1.0, 0.0), Waypoint("B", "B点", 1.0, 1.0)]
+    nav.request_mission(wps, loop=True)
+    nav.update(robot, [], 0.02)
+    for sim_t in (5.0, 9.0):
+        snap = nav.snapshot()
+        tx, ty = snap["target"]["x"], snap["target"]["y"]
+        robot._pose = (tx, ty, 0.0)
+        robot.sim_time = sim_t
+        nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "running" and snap["target"]["name"] == "A"
+    assert snap["mission"]["cycles"] == 1 and snap["mission"]["index"] == 0
+    assert snap["mission"]["completed_legs"] == 2 and snap["mission"]["loop"] is True
+
+    # stop breaks the loop and clears the mission
+    nav.request_stop()
+    nav.update(robot, [], 0.02)
+    snap = nav.snapshot()
+    assert snap["status"] == "stopped" and snap["mission"] is None and robot.stopped is True
+
+
+def test_mission_rejected_when_goto_disabled(omap):
+    from patrol.waypoints import Waypoint
+
+    nav = Navigator(omap, goto_enabled=False)
+    nav.request_mission([Waypoint("A", "A点", 1.0, 0.0)], loop=True)
+    snap = nav.snapshot()
+    assert snap["status"] == "failed" and "禁用" in snap["message"] and snap["mission"] is None
+
+
 def test_obstacle_makes_robot_wait_then_resume(omap):
     nav = Navigator(omap)
     robot = FakeRobot(0.0, 0.0, 0.0)

@@ -126,6 +126,14 @@ class Navigator:
         self._detour_sig = None
         self._last_detour_t = -1e9
         self._guard_base = 0
+        # patrol mission queue (our own loop-patrol mode: visit targets in order, optionally looping)
+        self._queue: List[Target] = []
+        self._queue_index = 0
+        self._queue_loop = False
+        self._mission_id = 0
+        self._cycles = 0
+        self._completed_legs = 0
+        self._leg_started = 0.0
 
     def _guard_events(self) -> int:
         if self.guard is None:
@@ -149,6 +157,24 @@ class Navigator:
         self._detour_active = False
         self.last_result = {"ok": False, "reason": reason, "target": target.to_dict()}
         self.history.append({"time": time.strftime("%H:%M:%S"), "event": "failed", "detail": reason})
+        self._queue = []
+        self._queue_index = 0
+        self._queue_loop = False
+
+    def request_mission(self, waypoints: List[Waypoint], loop: bool = False) -> int:
+        """Queue an ordered patrol mission over waypoints; loop=True cycles forever until stop."""
+        with self._lock:
+            self.revision += 1
+            if not waypoints:
+                self._reject_goto(Target(kind="point", x=0.0, y=0.0))
+                return self.revision
+            targets = [Target(kind="waypoint", x=float(w.x), y=float(w.y), name=w.name, label=w.label)
+                       for w in waypoints]
+            if not self.goto_enabled:
+                self._reject_goto(targets[0])
+                return self.revision
+            self._pending = {"type": "mission", "targets": targets, "loop": bool(loop)}
+            return self.revision
 
     def request_goto_point(self, x: float, y: float) -> int:
         with self._lock:
@@ -188,9 +214,26 @@ class Navigator:
                 "last_result": self.last_result,
                 "guard_events": self._guard_events(),
                 "detour": self._detour_active,
+                "mission": self._mission_snapshot(),
                 "history": list(self.history[-8:]),
                 "pose": {"x": round(self.pose[0], 3), "y": round(self.pose[1], 3),
                          "yaw": round(self.pose[2], 4)},
+            }
+
+    def _mission_snapshot(self) -> Optional[dict]:
+        with self._lock:
+            if not self._queue:
+                return None
+            return {
+                "id": self._mission_id,
+                "loop": self._queue_loop,
+                "active": self._mission_active,
+                "index": self._queue_index,
+                "total": len(self._queue),
+                "cycles": self._cycles,
+                "completed_legs": self._completed_legs,
+                "names": [t.name or f"({t.x:.2f},{t.y:.2f})" for t in self._queue],
+                "targets": [self._target_text(t) for t in self._queue],
             }
 
     def set_pose_from_robot(self, robot) -> None:
@@ -229,34 +272,108 @@ class Navigator:
             self._abort("stopped", "已立即停止")
             robot.stop()
             return
+        if req["type"] == "mission":
+            targets = req["targets"]
+            with self._lock:
+                self._mission_id += 1
+                self._queue = list(targets)
+                self._queue_index = 0
+                self._queue_loop = bool(req.get("loop", False))
+                self._cycles = 0
+                self._completed_legs = 0
+            self._start_leg(robot, targets[0], new_mission=True)
+            return
         target = Target(kind=req["kind"], x=req["x"], y=req["y"], name=req.get("name"), label=req.get("label"))
+        with self._lock:
+            self._mission_id += 1
+            self._queue = [target]
+            self._queue_index = 0
+            self._queue_loop = False
+            self._cycles = 0
+            self._completed_legs = 0
+        self._start_leg(robot, target, new_mission=True)
+
+    def _start_leg(self, robot, target: Target, new_mission: bool) -> bool:
+        """Snap + plan a leg to target and make it the active target."""
         pose = robot.pose()
         snapped = self.omap.snap_to_free(target.x, target.y, radius=self.radius, extra=self.extra, max_dist_m=0.35)
         if snapped is None:
             snapped = self.omap.snap_to_free(target.x, target.y, radius=self.radius, extra=0.0, max_dist_m=0.35)
         if snapped is None:
             self._fail(target, "目标点不可通行（离障碍物太近）")
-            return
+            return False
         target.x, target.y = snapped
         path = self.plan((pose[0], pose[1]), (target.x, target.y))
         if path is None:
             self._fail(target, "目标不可达（A* 找不到安全路径）")
-            return
+            return False
         with self._lock:
             self.target = target
             self.path = path
             self.path_index = 0
             self._progress = 0.0
             self.status = "running"
-            self.message = f"前往 {self._target_text(target)}"
+            self.message = self._leg_message(target)
             self._mission_active = True
-            self._mission_started = robot.sim_time
+            self._leg_started = robot.sim_time
             self._waiting_obstacle = False
             self._replans = 0
             self._detour_active = False
             self._detour_sig = None
             self._last_detour_t = -1e9
-            self._guard_base = self.guard.events if self.guard is not None else 0
+            if new_mission:
+                self._mission_started = robot.sim_time
+                self._guard_base = self.guard.events if self.guard is not None else 0
+        return True
+
+    def _leg_message(self, target: Target) -> str:
+        if len(self._queue) > 1:
+            tag = "循环巡检" if self._queue_loop else "巡检"
+            return f"{tag} {self._queue_index + 1}/{len(self._queue)}：前往 {self._target_text(target)}"
+        return f"前往 {self._target_text(target)}"
+
+    def _on_arrived(self, robot, dist_goal: float) -> None:
+        """Handle arrival at the current leg target; advance the mission queue or finish."""
+        next_target: Optional[Target] = None
+        with self._lock:
+            leg_elapsed = robot.sim_time - self._leg_started
+            last_target = self.target
+            leg_result = {
+                "ok": True,
+                "target": last_target.to_dict(),
+                "final_error_m": round(dist_goal, 3),
+                "elapsed_s": round(leg_elapsed, 1),
+                "replans": self._replans,
+                "safety_guard_events": self._guard_events(),
+            }
+            self.last_result = leg_result
+            self.history.append({"time": time.strftime("%H:%M:%S"), "event": "arrived",
+                                 "detail": f"{self._target_text(last_target)} 误差 {dist_goal:.2f} m"})
+            self._completed_legs += 1
+            if self._queue:
+                if self._queue_index + 1 < len(self._queue):
+                    self._queue_index += 1
+                    next_target = self._queue[self._queue_index]
+                elif self._queue_loop:
+                    self._queue_index = 0
+                    self._cycles += 1
+                    next_target = self._queue[0]
+            if next_target is None:
+                result = dict(leg_result)
+                result["n_targets"] = max(1, len(self._queue))
+                result["completed_legs"] = self._completed_legs
+                result["cycles"] = self._cycles
+                self.last_result = result
+                self.status = "arrived"
+                if len(self._queue) > 1:
+                    self.message = (f"巡检完成：{len(self._queue)} 个点 · {self._completed_legs} 段"
+                                    f" · {self._cycles} 轮")
+                else:
+                    self.message = f"已到达 {self._target_text(last_target)}（误差 {dist_goal:.2f} m）"
+                self._mission_active = False
+                self.path = []
+        if next_target is not None:
+            self._start_leg(robot, next_target, new_mission=False)
 
     def _target_text(self, t: Target) -> str:
         if t.label and t.label != t.name:
@@ -272,6 +389,9 @@ class Navigator:
             self.target = target
             self.path = []
             self._mission_active = False
+            self._queue = []
+            self._queue_index = 0
+            self._queue_loop = False
             self.last_result = {"ok": False, "reason": reason, "target": target.to_dict()}
             self.history.append({"time": time.strftime("%H:%M:%S"), "event": "failed", "detail": reason})
 
@@ -283,6 +403,9 @@ class Navigator:
             self._waiting_obstacle = False
             self._detour_active = False
             self._detour_sig = None
+            self._queue = []
+            self._queue_index = 0
+            self._queue_loop = False
 
     # ------------------------------------------------------------ sim thread tick
     def update(self, robot, obstacles: List[dict], dt: float) -> None:
@@ -301,22 +424,7 @@ class Navigator:
         # ---- arrival ----
         if dist_goal < self.arrive_radius:
             robot.stop()
-            with self._lock:
-                result = {
-                    "ok": True,
-                    "target": self.target.to_dict(),
-                    "final_error_m": round(dist_goal, 3),
-                    "elapsed_s": round(robot.sim_time - self._mission_started, 1),
-                    "replans": self._replans,
-                    "safety_guard_events": self._guard_events(),
-                }
-                self.last_result = result
-                self.status = "arrived"
-                self.message = f"已到达 {self._target_text(self.target)}（误差 {dist_goal:.2f} m）"
-                self._mission_active = False
-                self.path = []
-                self.history.append({"time": time.strftime("%H:%M:%S"), "event": "arrived",
-                                     "detail": f"{self._target_text(self.target)} 误差 {dist_goal:.2f} m"})
+            self._on_arrived(robot, dist_goal)
             return
 
         # ---- dynamic obstacle handling: detour if possible, hard-stop if too close ----
@@ -469,7 +577,7 @@ class Navigator:
         self._last_cmd = cmd
         self._send_command(robot, cmd)
 
-        # simple timeout
-        if robot.sim_time - self._mission_started > 150.0:
+        # simple per-leg timeout
+        if robot.sim_time - self._leg_started > 150.0:
             robot.stop()
             self._fail(self.target, "导航超时（150 s）")

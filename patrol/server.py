@@ -236,6 +236,23 @@ class _Handler(BaseHTTPRequestHandler):
             rt.clear_teleop()
             rev = rt.nav.request_goto_waypoint(wp)
             return self._send_json({"ok": True, "revision": rev})
+        if path == "/api/mission":
+            names = body.get("names")
+            if names is None:
+                names = body.get("targets")
+            if not isinstance(names, list) or not names:
+                return self._send_json({"ok": False, "error": "巡检队列为空"}, 400)
+            with rt.lock:
+                wps = []
+                for nm in names:
+                    wp = rt.store.find(str(nm))
+                    if wp is None:
+                        return self._send_json({"ok": False, "error": f"未找到点位 {nm}"}, 404)
+                    wps.append(wp)
+            rt.clear_teleop()
+            rev = rt.nav.request_mission(wps, bool(body.get("loop", False)))
+            return self._send_json({"ok": True, "revision": rev, "count": len(wps),
+                                    "loop": bool(body.get("loop", False))})
         if path == "/api/stop":
             rt.clear_teleop()
             rev = rt.nav.request_stop()

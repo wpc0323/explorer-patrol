@@ -402,6 +402,16 @@ button.block { width: 100%; padding: 10px 12px; font-size: 14px; }
 }
 .hidden { display: none !important; }
 
+.check-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  margin: 8px 0 0;
+  cursor: pointer;
+}
+.item input[type="checkbox"] { margin: 0; flex: 0 0 auto; }
+
 .teleop-pad {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

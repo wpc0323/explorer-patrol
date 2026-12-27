@@ -187,6 +187,28 @@ def test_goto_flow_and_publish(running_server):
     assert _post(base, "/api/nope", {})[0] == 404
 
 
+def test_mission_endpoint(running_server):
+    base, runtime, _ = running_server
+    s, r = _post(base, "/api/mission", {"names": [], "loop": True})
+    assert s == 400 and r["ok"] is False
+    s, r = _post(base, "/api/mission", {"names": ["W1", "不存在"], "loop": True})
+    assert s == 404 and r["ok"] is False
+    s, r = _post(base, "/api/mission", {"names": ["W3", "W1", "W3"], "loop": True})
+    assert s == 200 and r["ok"] is True and r["count"] == 3 and r["loop"] is True
+    robot = PublishRobot()
+    runtime.nav.update(robot, [], 0.02)
+    nav = json.loads(_get(base, "/api/state")[2])["nav"]
+    assert nav["status"] == "running"
+    assert nav["mission"]["total"] == 3 and nav["mission"]["loop"] is True
+    assert nav["mission"]["names"] == ["W3", "W1", "W3"]
+    assert nav["target"]["name"] == "W3"
+    # stopping clears the mission queue
+    _post(base, "/api/stop", {})
+    runtime.nav.update(robot, [], 0.02)
+    nav = json.loads(_get(base, "/api/state")[2])["nav"]
+    assert nav["status"] == "stopped" and nav["mission"] is None
+
+
 def test_mapping_mode_teleop_and_save(running_server):
     base, runtime, wp_file = running_server
     # teleop only works in mapping mode

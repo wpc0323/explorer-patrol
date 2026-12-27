@@ -97,6 +97,20 @@
       <div class="ann-table-wrap" id="annLegs"></div>
     </section>
 
+    <section class="card panel" id="missionPanel">
+      <h2>循环巡检队列 <span class="badge idle" id="missionBadge">未开始</span></h2>
+      <div class="list" id="missionWpList"><div class="empty">暂无标定点</div></div>
+      <div class="ann-actions" style="margin-top:6px;">
+        <button class="small" id="btnMissionAdd">加入队列（勾选）</button>
+        <button class="small" id="btnMissionAll">全部点位按顺序</button>
+        <button class="small" id="btnMissionClear">清空队列</button>
+      </div>
+      <div class="list" id="missionQueue"><div class="empty">队列为空</div></div>
+      <label class="check-line"><input type="checkbox" id="missionLoopChk" checked> 循环执行（到末尾回到第一个继续，直到「立即停止」）</label>
+      <button class="primary block" id="btnMissionStart" style="margin-top:8px;">开始巡检</button>
+      <p class="hint" id="missionInfo">勾选标定点后加入队列（可重复添加）；每到一个点停稳后自动前往下一个。</p>
+    </section>
+
     <section class="card panel">
       <h2>动态障碍（红点） <span class="count" id="obstacleCount">0</span></h2>
       <div class="list" id="obstacleList"><div class="empty">视野内暂无</div></div>
@@ -127,6 +141,9 @@
   let mappingImage = null;
   let mappingInfo = null;
   let mappingReqBusy = false;
+  let queuedMission = [];
+  let wpChecked = new Set();
+  let missionWpSig = "";
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmt = (v, n = 2) => Number(v).toFixed(n);
@@ -418,6 +435,62 @@
     }).join("");
   }
 
+  function renderMissionWaypoints(waypoints) {
+    window.__lastWaypoints = waypoints || [];
+    const sig = window.__lastWaypoints.map((w) => `${w.name}|${w.label}|${w.x}|${w.y}`).join(";");
+    if (sig === missionWpSig) return;
+    missionWpSig = sig;
+    const box = $("#missionWpList");
+    if (!window.__lastWaypoints.length) { box.innerHTML = '<div class="empty">暂无标定点</div>'; return; }
+    box.innerHTML = window.__lastWaypoints.map((wp) => `<label class="item" style="cursor:pointer;">
+        <input type="checkbox" data-name="${esc(wp.name)}" ${wpChecked.has(wp.name) ? "checked" : ""}>
+        <span class="dot ${wp.kind === "start" ? "start" : ""}"></span>
+        <div class="grow"><span class="name">${esc(wp.name)}</span>
+          <div class="sub">${esc(wp.label)} · (${fmt(wp.x)}, ${fmt(wp.y)})</div></div>
+      </label>`).join("");
+    box.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (cb.checked) wpChecked.add(cb.dataset.name); else wpChecked.delete(cb.dataset.name);
+      });
+    });
+  }
+
+  function renderMissionQueue() {
+    const box = $("#missionQueue");
+    if (!queuedMission.length) { box.innerHTML = '<div class="empty">队列为空</div>'; return; }
+    box.innerHTML = queuedMission.map((q, i) => `<div class="item">
+        <span class="dot"></span>
+        <div class="grow"><span class="name">${i + 1}. ${esc(q.name)}</span>
+          <div class="sub">${esc(q.label)}</div></div>
+        <button class="small" data-idx="${i}">移除</button>
+      </div>`).join("");
+    box.querySelectorAll("button[data-idx]").forEach((b) => {
+      b.addEventListener("click", () => { queuedMission.splice(Number(b.dataset.idx), 1); renderMissionQueue(); });
+    });
+  }
+
+  function renderMissionProgress(nav) {
+    const m = nav.mission;
+    const badge = $("#missionBadge");
+    const info = $("#missionInfo");
+    if (!m) {
+      badge.textContent = "未开始"; badge.className = "badge idle";
+      info.textContent = "勾选标定点后加入队列（可重复添加）；每到一个点停稳后自动前往下一个。";
+      return;
+    }
+    if (m.active) {
+      badge.textContent = m.loop ? "循环巡检中" : "巡检中";
+      badge.className = "badge running";
+    } else {
+      const st = nav.status;
+      badge.textContent = st === "arrived" ? "已完成" : (st === "failed" ? "失败" : "已停止");
+      badge.className = "badge " + (st === "arrived" ? "arrived" : (st === "failed" ? "failed" : "stopped"));
+    }
+    info.textContent = `队列 ${m.total} 个点 · 当前第 ${m.index + 1}/${m.total} 个（${m.targets[m.index] || "-"}）`
+      + ` · 已完成 ${m.completed_legs} 段 · 第 ${m.cycles + 1} 轮`
+      + (m.active && m.loop ? " · 循环中，点「立即停止」结束" : "");
+  }
+
   function renderHistory(history) {
     const box = $("#historyList");
     if (!history || !history.length) { box.innerHTML = '<div class="empty">暂无记录</div>'; return; }
@@ -448,6 +521,8 @@
     $("#messageText").textContent = nav.message || "等待指令";
     renderObstacles(state.obstacles || [], mapMeta.camera.memory_s);
     renderHistory(nav.history || []);
+    renderMissionWaypoints(state.waypoints || []);
+    renderMissionProgress(nav);
   }
 
   function draw() {
@@ -554,6 +629,37 @@
       try { await postJSON("/api/stop", {}); toast("已发送停止指令"); setCandidate(null); poll(); }
       catch (e) { toast(e.message, true); }
     });
+    $("#btnMissionAdd").addEventListener("click", () => {
+      const wps = window.__lastWaypoints || [];
+      if (!wps.length) { toast("暂无标定点", true); return; }
+      let added = 0;
+      for (const wp of wps) {
+        if (wpChecked.has(wp.name)) { queuedMission.push({ name: wp.name, label: wp.label }); added++; }
+      }
+      if (!added) { toast("请先勾选标定点", true); return; }
+      wpChecked.clear();
+      document.querySelectorAll('#missionWpList input[type="checkbox"]').forEach((cb) => { cb.checked = false; });
+      renderMissionQueue();
+      toast(`已加入 ${added} 个到巡检队列`);
+    });
+    $("#btnMissionAll").addEventListener("click", () => {
+      const wps = window.__lastWaypoints || [];
+      if (!wps.length) { toast("暂无标定点", true); return; }
+      queuedMission = wps.map((wp) => ({ name: wp.name, label: wp.label }));
+      renderMissionQueue();
+      toast(`已按标定顺序加入全部 ${queuedMission.length} 个点`);
+    });
+    $("#btnMissionClear").addEventListener("click", () => { queuedMission = []; renderMissionQueue(); });
+    $("#btnMissionStart").addEventListener("click", async () => {
+      if (!queuedMission.length) { toast("巡检队列为空，先加入标定点", true); return; }
+      const loop = $("#missionLoopChk").checked;
+      try {
+        await postJSON("/api/mission", { names: queuedMission.map((q) => q.name), loop });
+        toast(loop ? "开始循环巡检（点「立即停止」结束）" : "开始巡检");
+        poll();
+      } catch (e) { toast(e.message, true); }
+    });
+
     $("#btnUndo").addEventListener("click", () => annAction("/api/annotate/undo"));
     $("#btnClear").addEventListener("click", () => annAction("/api/annotate/clear"));
     $("#btnSave").addEventListener("click", () => annAction("/api/annotate/save"));
