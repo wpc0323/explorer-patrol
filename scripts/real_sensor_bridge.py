@@ -85,7 +85,7 @@ def main() -> int:
     ap.add_argument("--url", default="http://127.0.0.1:8765/api/sensor/scan")
     ap.add_argument("--n-bins", type=int, default=360)
     ap.add_argument("--range-max", type=float, default=8.0)
-    ap.add_argument("--min-height", type=float, default=0.06)
+    ap.add_argument("--min-height", type=float, default=0.20)
     ap.add_argument("--max-height", type=float, default=1.4)
     ap.add_argument("--min-interval", type=float, default=0.12, help="min seconds between posts")
     ap.add_argument("--dry-run", action="store_true")

@@ -137,9 +137,9 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 
 这台机器人的传感器（Livox MID-360 点云 5.3 Hz、RealSense 435i 深度/RGB）是 **ROS2 Humble 话题**（`/livox_Lidar_node/xyz/pointcloud`、`/camera/camera2/image_depth` 等），SDK 文档里的 `rt/camera/...` DDS 话题在当前镜像上没有发布者（`cyclonedds ps` 为 0）。我们自己实现了一条传感器桥：
 
-1. `scripts/real_sensor_bridge.py`（系统 python3 + ROS2，只读原始雷达点云）：PointCloud2 → 按机器人静态 TF `base_link→laser_link`（x=0.08418, y=0.0005, z=0.17608, roll=-0.34907, pitch=0, yaw=-1.5708）转到 base_link；按高度带（地面之上 0.06~1.4 m）滤掉地面，投影成 **360 格（1°）2D 距离扫描**（每格取最近点，8 m 上限）→ `POST /api/sensor/scan`。
+1. `scripts/real_sensor_bridge.py`（系统 python3 + ROS2，只读原始雷达点云）：PointCloud2 → 按机器人静态 TF `base_link→laser_link`（x=0.08418, y=0.0005, z=0.17608, roll=-0.34907, pitch=0, yaw=-1.5708）转到 base_link；按高度带（地面之上 0.20~1.4 m，抬高下限避免机身俯仰/晃动把地面回波漏进来产生噪点和假障碍）滤掉地面，投影成 **360 格（1°）2D 距离扫描**（每格取最近点，8 m 上限）→ `POST /api/sensor/scan`。
 2. `patrol/mapping.py::MappingSession.integrate_scan()`：用我们自己的 log-odds 占据栅格消化真实扫描（同一套 `MappingSession`、同一套保存 PGM/YAML 与网页显示）；
-3. `patrol/real_sensors.py::ScanPerception`：扫描端点靠近地图已占用格 → 静态墙忽略；**只有落在已有地图「已知空闲格」里的端点**才会被聚类 + 最近邻跟踪成我们自己的红点（0.8 s 未再看到消失），协议与仿真感知一致。空白地图（还没建图）或未知区域里**不会出红点**——红点只表示「在已有地图的基础上多出来的、不属于静态地图的东西」。保存新地图后 `ScanPerception` 会按新图重建。
+3. `patrol/real_sensors.py::ScanPerception`：扫描端点靠近地图已占用格（容差 `map_tol_m=0.35 m`，兼容建图噪点/散点）→ 静态墙/家具忽略；**只有落在已有地图「已知空闲格且距未知边界 ≥0.15 m」里的端点**、且所在簇至少 2 个角度格、且连续 `min_hits=3` 帧（约 0.5 s）都能看到，才会被聚类 + 最近邻跟踪成我们自己的红点（0.8 s 未再看到消失），显示编号始终为 `1..N`，协议与仿真感知一致。空白地图（还没建图）或未知区域里**不会出红点**——红点只表示「在已有地图的基础上持续存在的、不属于静态地图的东西」。保存新地图后 `ScanPerception` 会按新图重建。
 
 真机运行步骤（两个 SSH 标签页）：
 ```bash
@@ -216,7 +216,7 @@ cd ~/explorer-patrol-linux/explorer-patrol
 
 ```bash
 python -m pytest -q tests
-# 61 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/校验/无 scipy 距离变换回退、
+# 68 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/校验/无 scipy 距离变换回退、
 # 标定会话（吸附/转角分类/撤销清空/保存格式与审计/锁定与重载/标签冲突）、
 # 手动建图（单帧扫图/动态障碍透明/多帧成图并保存重载/A* 可用/清空/保存校验）、
 # 真机传感器（雷达点云→2D扫描条带/安装TF/PointCloud2 解析/真实扫描建图保存/扫描红点跟踪消失）、

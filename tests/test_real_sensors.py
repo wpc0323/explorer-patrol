@@ -101,25 +101,45 @@ def test_scan_perception_detects_offmap_objects_only():
     per = ScanPerception(omap, memory_s=0.8)
     n = 360
     step = 2.0 * math.pi / n
-    ranges = np.full(n, np.nan, dtype=np.float32)
-    ranges[180] = 3.8            # east wall (on the map) -> static, no red dot
-    ang = math.atan2(0.6, 1.3)   # an off-map object at (1.3, 0.6)
-    rng = math.hypot(1.3, 0.6)
-    idx = int(round((ang + math.pi) / step)) % n
-    ranges[idx] = rng
-    t1 = per.update((0.0, 0.0, 0.0), ranges, -math.pi, step, sim_time=0.0, range_max=6.0)
+
+    def frame(with_obj=True):
+        r = np.full(n, np.nan, dtype=np.float32)
+        r[270] = 3.8                 # north wall (on the map) -> static, no red dot
+        if with_obj:
+            for d in (-1, 0, 1):     # off-map object at (1.0, 0.0) spanning 3 bins
+                r[(180 + d) % n] = 1.0
+        return r
+
+    # one-frame/short blips are not confirmed: needs min_hits=3 consecutive scans
+    assert per.update((0.0, 0.0, 0.0), frame(), -math.pi, step, sim_time=0.0, range_max=6.0) == []
+    assert per.update((0.0, 0.0, 0.0), frame(), -math.pi, step, sim_time=0.2, range_max=6.0) == []
+    t1 = per.update((0.0, 0.0, 0.0), frame(), -math.pi, step, sim_time=0.4, range_max=6.0)
     assert len(t1) == 1
-    assert math.hypot(t1[0]["x"] - 1.3, t1[0]["y"] - 0.6) < 0.25
+    assert math.hypot(t1[0]["x"] - 1.0, t1[0]["y"]) < 0.25
     tid = t1[0]["id"]
-    t2 = per.update((0.0, 0.0, 0.0), ranges, -math.pi, step, sim_time=0.2, range_max=6.0)
+    t2 = per.update((0.0, 0.0, 0.0), frame(), -math.pi, step, sim_time=0.6, range_max=6.0)
     assert len(t2) == 1 and t2[0]["id"] == tid and t2[0]["fading"] is False
 
-    wall_only = np.full(n, np.nan, dtype=np.float32)
-    wall_only[180] = 3.8
-    t3 = per.update((0.0, 0.0, 0.0), wall_only, -math.pi, step, sim_time=0.5, range_max=6.0)
+    wall_only = frame(with_obj=False)
+    t3 = per.update((0.0, 0.0, 0.0), wall_only, -math.pi, step, sim_time=0.9, range_max=6.0)
     assert len(t3) == 1 and t3[0]["fading"] is True
-    t4 = per.update((0.0, 0.0, 0.0), wall_only, -math.pi, step, sim_time=1.5, range_max=6.0)
+    t4 = per.update((0.0, 0.0, 0.0), wall_only, -math.pi, step, sim_time=1.6, range_max=6.0)
     assert t4 == []
+
+
+def test_scan_perception_ignores_points_near_mapped_clutter():
+    # live scan hitting static clutter whose mapped cells are sparse/noisy:
+    # a point within map_tol_m (0.35) of an occupied cell is NOT a red dot
+    omap = make_demo_map()
+    per = ScanPerception(omap, memory_s=0.8, min_hits=1, min_cluster_points=1)
+    n = 360
+    step = 2.0 * math.pi / n
+    r = np.full(n, np.nan, dtype=np.float32)
+    ang = math.atan2(0.6, 1.3)      # (1.3, 0.6) is 0.28 m from the pillar's map cells
+    idx = int(round((ang + math.pi) / step)) % n
+    for d in (-1, 0, 1):
+        r[(idx + d) % n] = math.hypot(1.3, 0.6)
+    assert per.update((0.0, 0.0, 0.0), r, -math.pi, step, sim_time=0.0, range_max=6.0) == []
 
 
 def test_scan_perception_no_red_dots_without_map_or_in_unknown_area():
@@ -147,11 +167,14 @@ def test_scan_perception_no_red_dots_without_map_or_in_unknown_area():
     omap.unknown[min(r0, r1):max(r0, r1) + 1, min(c0, c1):max(c0, c1) + 1] = False
     per = ScanPerception(omap, memory_s=0.8)
     scan = np.full(n_bins, np.nan, dtype=np.float32)
-    scan[180] = 1.2                                   # (1.2, 0.0) inside mapped free corridor
+    for d in (-1, 0, 1):
+        scan[(180 + d) % n_bins] = 1.2                # (1.2, 0.0) inside mapped free corridor
     ang_unk = math.atan2(2.0, 0.5)
     i_unk = int(round((ang_unk + math.pi) / step)) % n_bins
     scan[i_unk] = math.hypot(0.5, 2.0)                # (0.5, 2.0) lies in the unknown area
-    tracks = per.update((0.0, 0.0, 0.0), scan, -math.pi, step, sim_time=0.1, range_max=6.0)
+    tracks = []
+    for k in range(3):
+        tracks = per.update((0.0, 0.0, 0.0), scan, -math.pi, step, sim_time=0.1 * k, range_max=6.0)
     assert len(tracks) == 1
     assert math.hypot(tracks[0]["x"] - 1.2, tracks[0]["y"]) < 0.25
 
@@ -167,19 +190,25 @@ def test_scan_red_dot_ids_are_compact():
         for (x, y) in points:
             ang = math.atan2(y, x)
             idx = int(round((ang + math.pi) / step)) % n
-            ranges[idx] = math.hypot(x, y)
+            rng = math.hypot(x, y)
+            for d in (-1, 0):            # 2 bins per object -> valid cluster
+                ranges[(idx + d) % n] = rng
         return ranges
 
-    both = scan_at([(1.2, 0.4), (1.2, -0.4)])
-    t1 = per.update((0.0, 0.0, 0.0), both, -math.pi, step, sim_time=0.0, range_max=6.0)
+    def feed(points, t):
+        return per.update((0.0, 0.0, 0.0), scan_at(points), -math.pi, step, sim_time=t,
+                          range_max=6.0)
+
+    both = [(0.9, 0.4), (0.9, -0.4)]
+    assert feed(both, 0.0) == [] and feed(both, 0.1) == []
+    t1 = feed(both, 0.2)
     assert [t["id"] for t in t1] == [1, 2]
     # one dot gone (and the other re-seen after memory expiry) -> remaining is #1
-    t2 = per.update((0.0, 0.0, 0.0), scan_at([(1.2, -0.4)]), -math.pi, step, sim_time=1.2,
-                    range_max=6.0)
+    t2 = feed([(0.9, -0.4)], 1.2)
     assert len(t2) == 1 and t2[0]["id"] == 1
-    # all gone, then a fresh dot appears -> numbering restarts at #1
-    t3 = per.update((0.0, 0.0, 0.0), scan_at([]), -math.pi, step, sim_time=2.1, range_max=6.0)
+    # all gone -> empty; then a fresh dot appears and is confirmed -> starts at #1
+    t3 = feed([], 2.2)
     assert t3 == []
-    t4 = per.update((0.0, 0.0, 0.0), scan_at([(1.3, 0.0)]), -math.pi, step, sim_time=2.2,
-                    range_max=6.0)
+    assert feed([(1.0, 0.0)], 2.3) == [] and feed([(1.0, 0.0)], 2.4) == []
+    t4 = feed([(1.0, 0.0)], 2.5)
     assert len(t4) == 1 and t4[0]["id"] == 1

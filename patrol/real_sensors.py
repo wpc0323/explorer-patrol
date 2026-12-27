@@ -41,13 +41,15 @@ def _rot_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
 
 
 def lidar_points_to_scan(points_laser: np.ndarray, mount: dict = None, n_bins: int = 360,
-                         range_max: float = 8.0, min_height: float = 0.06,
+                         range_max: float = 8.0, min_height: float = 0.20,
                          max_height: float = 1.4, min_range: float = 0.15,
                          ground_z: float = BASE_LINK_GROUND_Z) -> np.ndarray:
     """Project 3D lidar points (laser frame) into a 360-bin 2D range scan in base_link XY.
 
     Points are moved into base_link using the static mount TF, ground points are
-    dropped by a height band, and the minimum range per 1-degree bin is kept.
+    dropped by a height band (0.20~1.4 m above ground: keeps walls/furniture/people
+    and rejects floor returns that leak through when the body pitches/sways), and
+    the minimum range per 1-degree bin is kept.
     Returns float32 array of length n_bins with NaN for bins without a return.
     """
     mount = mount or LASER_TF
@@ -80,7 +82,7 @@ def lidar_points_to_scan(points_laser: np.ndarray, mount: dict = None, n_bins: i
 
 
 class ScanTrack:
-    __slots__ = ("id", "x", "y", "last_seen", "first_seen")
+    __slots__ = ("id", "x", "y", "last_seen", "first_seen", "hits")
 
     def __init__(self, tid: int, x: float, y: float, t: float):
         self.id = tid
@@ -88,20 +90,26 @@ class ScanTrack:
         self.y = y
         self.last_seen = t
         self.first_seen = t
+        self.hits = 1
 
 
 class ScanPerception:
     """Dynamic obstacles from 2D scans + our static map (own implementation).
 
-    Scan endpoints close to an occupied map cell are static structure and are
-    ignored. Remaining endpoints inside the mapped area are clustered and tracked
-    as "non-map objects" (red dots); tracks unseen for ``memory_s`` disappear.
+    A scan endpoint becomes a red-dot candidate only if it lies well inside the
+    mapped known-free area (not near unknown cells), is farther than
+    ``map_tol_m`` from every occupied map cell (tolerant to mapping noise), and
+    belongs to a cluster with at least ``min_cluster_points`` bins. Candidates
+    are clustered and tracked; a track is reported only after ``min_hits``
+    consecutive scans (one-frame noise/reflections never show up), keeps a
+    compact display id 1..N, and disappears after ``memory_s`` without hits.
     """
 
     def __init__(self, omap: "OccupancyMap", memory_s: float = 0.8,
-                 map_tol_m: float = 0.22, cluster_gap_m: float = 0.45,
+                 map_tol_m: float = 0.35, cluster_gap_m: float = 0.45,
                  match_dist_m: float = 0.7, max_range_m: float = 6.0,
-                 min_range_m: float = 0.25, min_cluster_points: int = 1):
+                 min_range_m: float = 0.25, min_cluster_points: int = 2,
+                 min_hits: int = 3, free_margin_m: float = 0.15):
         self.omap = omap
         self.memory_s = float(memory_s)
         self.map_tol_m = float(map_tol_m)
@@ -110,11 +118,25 @@ class ScanPerception:
         self.max_range_m = float(max_range_m)
         self.min_range_m = float(min_range_m)
         self.min_cluster_points = int(min_cluster_points)
+        self.min_hits = int(min_hits)
+        self.free_margin_m = float(free_margin_m)
         self.tracks: Dict[int, ScanTrack] = {}
         self._next_id = 1
         # known-free cells of the active map: red dots may only live on top of an
-        # existing map (unknown/unexplored area is NOT a "non-map object")
-        self._free_mask = (~omap.occ) & (~omap.unknown)
+        # existing map (unknown/unexplored area is NOT a "non-map object").
+        # Erode the free space by free_margin_m so endpoints at the frontier
+        # between mapped and unknown areas are ignored as well.
+        free = (~omap.occ) & (~omap.unknown)
+        k = int(math.ceil(self.free_margin_m / omap.resolution)) if self.free_margin_m > 0 else 0
+        inner = free.copy()
+        h, w = free.shape
+        for dr in range(-k, k + 1):
+            for dc in range(-k, k + 1):
+                if dr == 0 and dc == 0:
+                    continue
+                inner[max(0, dr):h + min(0, dr), max(0, dc):w + min(0, dc)] &= \
+                    free[max(0, -dr):h + min(0, -dr), max(0, -dc):w + min(0, -dc)]
+        self._free_mask = inner
         # precompute occupied cell centres once
         occ_rc = np.argwhere(omap.occ)
         self._occ_xy = np.empty((0, 2), dtype=np.float64)
@@ -247,6 +269,7 @@ class ScanPerception:
                 tr.x = 0.4 * tr.x + 0.6 * ex
                 tr.y = 0.4 * tr.y + 0.6 * ey
                 tr.last_seen = sim_time
+                tr.hits += 1
                 used.add(best_id)
 
         expired = [tid for tid, tr in self.tracks.items() if sim_time - tr.last_seen > self.memory_s]
@@ -254,8 +277,9 @@ class ScanPerception:
             del self.tracks[tid]
 
         out = []
-        # display ids are compact 1..N (max id == number of visible red dots)
-        for eid, tid in enumerate(sorted(self.tracks), start=1):
+        # only confirmed tracks (seen >= min_hits scans), display ids compact 1..N
+        visible = [tid for tid in sorted(self.tracks) if self.tracks[tid].hits >= self.min_hits]
+        for eid, tid in enumerate(visible, start=1):
             tr = self.tracks[tid]
             age = max(0.0, sim_time - tr.last_seen)
             out.append({"id": eid, "x": round(tr.x, 3), "y": round(tr.y, 3),
