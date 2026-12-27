@@ -113,7 +113,8 @@ def main() -> int:
                     goto_enabled=args.allow_goto,
                     turn_cmd=args.turn_cmd, steer_cmd=args.steer_cmd)
     nav.set_pose_from_robot(robot)
-    runtime = PatrolRuntime(omap, session, nav, mapping=mapping)
+    map_name = Path(args.map).stem if args.map else None
+    runtime = PatrolRuntime(omap, session, nav, mapping=mapping, map_name=map_name)
     server = PatrolServer(runtime, host=args.host, port=args.port)
     server.start()
     fov_source = RealFov()
@@ -135,11 +136,18 @@ def main() -> int:
 
     tracks: list = []
     last_scan_seq = 0
+    last_map_version = runtime.map_version
     dt = 0.05
     last_pub = -1e9
     try:
         while runtime.running:
             t_tick = time.perf_counter()
+            if runtime.map_version != last_map_version:
+                # map was hot-swapped after saving in mapping mode: red-dot perception
+                # must use the new occupancy grid (and old tracks are meaningless)
+                last_map_version = runtime.map_version
+                perception = ScanPerception(runtime.omap)
+                tracks = []
             tele = runtime.teleop_command() if runtime.active_mode == "mapping" else None
             if tele is not None:
                 robot.set_command(*tele)

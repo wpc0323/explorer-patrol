@@ -293,3 +293,54 @@ def test_mapping_mode_teleop_and_save(running_server):
     assert s == 200 and r["ok"] is True
     st = json.loads(_get(base, "/api/mapping/state")[2])
     assert st["scans"] == 0 and st["known_percent"] == 0.0
+
+
+def test_save_map_hot_swaps_map_for_annotate_and_nav(running_server):
+    base, runtime, wp_file = running_server
+    meta0 = json.loads(_get(base, "/api/map")[2])
+    assert meta0["map_version"] == 1
+    old_omap = runtime.omap
+
+    # build a tiny real map in the mapping session: free corridor + one wall cell
+    m = runtime.mapping
+    r0, c0 = m.world_to_grid(0.3, 0.6)
+    r1, c1 = m.world_to_grid(2.4, -0.6)
+    rr0, rr1 = min(r0, r1), max(r0, r1) + 1
+    cc0, cc1 = min(c0, c1), max(c0, c1) + 1
+    m.seen[rr0:rr1, cc0:cc1] = True
+    m.log_odds[rr0:rr1, cc0:cc1] = -1.0
+    rw, cw = m.world_to_grid(2.5, 0.0)
+    m.seen[rw, cw] = True
+    m.log_odds[rw, cw] = 2.0
+    m.scans = 2
+
+    s, r = _post(base, "/api/mapping/save", {"name": "hot_map"})
+    assert s == 200 and r["ok"] is True
+    assert r["map_version"] == 2 and r["map_name"] == "hot_map"
+
+    # /api/map and /api/state immediately expose the new map (no restart)
+    meta1 = json.loads(_get(base, "/api/map")[2])
+    assert meta1["map_version"] == 2 and meta1["map_name"] == "hot_map"
+    assert meta1["occ_b64"] != meta0["occ_b64"]
+    st = json.loads(_get(base, "/api/state")[2])
+    assert st["map_version"] == 2 and st["map_name"] == "hot_map"
+
+    # session / navigator are now bound to the new grid, auto-goto enabled
+    assert runtime.omap is not old_omap
+    assert runtime.session.omap is runtime.omap
+    assert runtime.nav.omap is runtime.omap
+    assert runtime.nav.goto_enabled is True
+    ann_st = json.loads(_get(base, "/api/annotate/state")[2])
+    # old demo waypoints are not valid on the partial new map -> draft reset, warned
+    assert ann_st["waypoints"] == [] and ann_st["load_warning"]
+    assert st["waypoints"] == []
+
+    # annotate + nav work directly on the new map
+    s, r = _post(base, "/api/annotate/add", {"x": 0.6, "y": 0.0})
+    assert s == 200 and r["ok"] is True and len(r["waypoints"]) == 1
+    s, r = _post(base, "/api/goto_point", {"x": 2.0, "y": 0.0})
+    assert s == 200 and r["ok"] is True
+    robot = PublishRobot(0.6, 0.0, 0.0)
+    runtime.nav.update(robot, [], 0.02)
+    nav = json.loads(_get(base, "/api/state")[2])["nav"]
+    assert nav["status"] == "running" and nav["path"]

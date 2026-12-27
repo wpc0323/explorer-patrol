@@ -197,6 +197,7 @@ class AnnotationSession:
                 "legs": legs,
                 "total_length_m": float(sum(l.get("length_m", 0.0) for l in legs)),
                 "saved": self.saved,
+                "load_warning": self.load_warning,
             }
 
     # ------------------------------------------------------------ mutations
@@ -325,6 +326,18 @@ class AnnotationSession:
             self.saved = False
             self.load_warning = ""
             return self.payload(message="已载入已保存的标定，可继续编辑"), 200
+
+    def reset_for_map(self) -> None:
+        """Called after the occupancy map is hot-swapped: drop the draft, keep only
+        waypoints from the saved YAML that are still valid on the new map."""
+        with self.lock:
+            try:
+                self.points = self._load_points()
+                self.load_warning = ""
+            except ValueError as exc:
+                self.points = []
+                self.load_warning = f"已有标定不适用于新地图（{exc}），已从空白开始"
+            self.saved = False
 
     # ------------------------------------------------------------ adapters
     def as_waypoints(self) -> List[Waypoint]:

@@ -257,7 +257,7 @@ class MappingSession:
             omap.save(out_yaml, image_name=f"{name}.pgm")
             self.saved_to = str(out_yaml)
             msg = (f"已保存 {name}.pgm/.yaml（已知 {float(self.seen.mean()) * 100:.1f}%）；"
-                   f"用 --map maps/{name}.yaml 启动即可在这张图上标定/导航")
+                   "地图已生效，标定/导航模式可直接使用")
         return {"ok": True, "message": msg, "saved_to": str(out_yaml), "name": name}, 200
 
     def clear(self) -> Tuple[Dict, int]:

@@ -37,7 +37,7 @@ class PatrolRuntime:
     """Shared state between the simulation loop and HTTP handlers."""
 
     def __init__(self, omap: OccupancyMap, session: AnnotationSession, nav: Navigator,
-                 mapping: MappingSession | None = None):
+                 mapping: MappingSession | None = None, map_name: str | None = None):
         self.omap = omap
         self.session = session
         # The store is rebuilt from the annotation draft after every mutation, so
@@ -55,6 +55,9 @@ class PatrolRuntime:
                              "velocity": {"vx": 0.0, "vy": 0.0},
                              "obstacles": [], "fov": None}
         self.running = True
+        # bumped whenever the active occupancy map is swapped (save map -> hot switch)
+        self.map_version = 1
+        self.map_name = map_name
         self._map_payload = self._build_map_payload()
 
     # ---------- mode / teleop (web thread writes, sim thread reads) ----------
@@ -157,7 +160,29 @@ class PatrolRuntime:
         }
 
     def map_payload(self) -> dict:
-        return dict(self._map_payload)
+        payload = dict(self._map_payload)
+        payload["map_version"] = self.map_version
+        payload["map_name"] = self.map_name
+        return payload
+
+    def reload_map(self, yaml_path, allow_goto: bool = True) -> OccupancyMap:
+        """Hot-swap the active map from a saved yaml (used right after mapping.save).
+
+        Annotation/navigation/perception all switch to the new grid immediately, the
+        annotation draft is re-validated against it, and auto-goto is enabled because
+        the map now describes the real area we just mapped.
+        """
+        omap = OccupancyMap.load(yaml_path)
+        with self.lock:
+            self.omap = omap
+            self.session.omap = omap
+            self.session.reset_for_map()
+            self.nav.rebind_map(omap, goto_enabled=bool(allow_goto))
+            self.map_version += 1
+            self.map_name = Path(str(yaml_path)).stem
+            self.sync_store()
+            self._map_payload = self._build_map_payload()
+        return omap
 
     def sync_store(self) -> None:
         with self.lock:
@@ -170,6 +195,7 @@ class PatrolRuntime:
         nav = self.nav.snapshot()
         return {**base, "nav": nav, "waypoints": waypoints,
                 "mode": self.active_mode,
+                "map_version": self.map_version, "map_name": self.map_name,
                 "teleop_active": self.teleop_command() is not None}
 
 
@@ -321,6 +347,16 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json({"ok": True, "seq": seq})
         if path == "/api/mapping/save":
             payload, code = rt.mapping.save(str(body.get("name", "mapped_map")))
+            if payload.get("ok") and payload.get("saved_to"):
+                try:
+                    rt.reload_map(payload["saved_to"], allow_goto=True)
+                    payload["map_version"] = rt.map_version
+                    payload["map_name"] = rt.map_name
+                    payload["message"] = (f"已保存 {payload.get('name', '')} 并切换到新地图；"
+                                          "标定/导航模式立即可用，无需重启")
+                except Exception as exc:
+                    payload["switch_error"] = str(exc)
+                    payload["message"] = f"已保存，但切换到新地图失败：{exc}"
             return self._send_json(payload, code)
         if path == "/api/mapping/clear":
             payload, code = rt.mapping.clear()

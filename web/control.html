@@ -79,7 +79,7 @@
         <button class="primary small" id="btnMapSave">保存地图</button>
         <button class="small" id="btnMapClear">清空重建</button>
       </div>
-      <p class="hint">虚拟 360° 激光 + 占据栅格实时建图（动态行人按透明处理）。保存后用 <code>--map maps/&lt;名字&gt;.yaml</code> 重启服务，就能在这张图上标定和导航。</p>
+      <p class="hint">虚拟 360° 激光 + 占据栅格实时建图（动态行人按透明处理）。点「保存地图」后立即切换到新地图，标定/导航模式直接就能用，无需重启。</p>
     </section>
 
     <section class="card panel" id="annPanel">
@@ -141,6 +141,7 @@
   let mappingImage = null;
   let mappingInfo = null;
   let mappingReqBusy = false;
+  let mapRefreshing = false;
   let queuedMission = [];
   let wpChecked = new Set();
   let missionWpSig = "";
@@ -559,12 +560,47 @@
       const state = await (await fetch("/api/state")).json();
       lastState = state;
       renderNavInfo(state);
+      if (mapMeta && state.map_version != null && state.map_version !== mapMeta.map_version) {
+        await refreshMap();
+      }
       draw();
     } catch (e) {
       console.warn("poll failed", e);
     } finally {
       polling = false;
       setTimeout(poll, 120);
+    }
+  }
+
+  // Hot-swap the map on screen (after saving a newly built map on the server):
+  // re-fetch /api/map + annotation state and rebuild the renderer, so annotate
+  // and navigation modes immediately show/use the new map without a restart.
+  async function refreshMap() {
+    if (mapRefreshing) return;
+    mapRefreshing = true;
+    try {
+      const [meta, annState] = await Promise.all([
+        loadMapData(),
+        fetch("/api/annotate/state").then((r) => r.json()),
+      ]);
+      mapMeta = meta;
+      pmap = new PatrolMap(canvas, mapMeta);
+      setCandidate(null);
+      queuedMission = [];
+      wpChecked.clear();
+      missionWpSig = "";
+      renderMissionQueue();
+      $("#memoryHint").textContent = mapMeta.camera.memory_s.toFixed(1);
+      applyAnn(annState);
+      if (ann.load_warning) showAnnMsg(ann.load_warning, false);
+      else showAnnMsg("新地图已生效：请按顺序点击巡检过程点（第一个点为起点，loop 时最后自动回到它）。", true);
+      renderAnn();
+      toast(`已切换到新地图${mapMeta.map_name ? " " + mapMeta.map_name : ""}，标定/导航模式立即可用`);
+      draw();
+    } catch (e) {
+      console.warn("refreshMap failed", e);
+    } finally {
+      mapRefreshing = false;
     }
   }
 
@@ -591,6 +627,9 @@
         const r = await postJSON("/api/mapping/save", { name: $("#mapName").value });
         toast(r.message);
         fetchMappingState();
+        if (r && r.ok && r.map_version && mapMeta && r.map_version !== mapMeta.map_version) {
+          await refreshMap();
+        }
       } catch (e) { toast(e.message, true); }
     });
     $("#btnMapClear").addEventListener("click", async () => {

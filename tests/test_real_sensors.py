@@ -120,3 +120,37 @@ def test_scan_perception_detects_offmap_objects_only():
     assert len(t3) == 1 and t3[0]["fading"] is True
     t4 = per.update((0.0, 0.0, 0.0), wall_only, -math.pi, step, sim_time=1.5, range_max=6.0)
     assert t4 == []
+
+
+def test_scan_perception_no_red_dots_without_map_or_in_unknown_area():
+    from patrol.arena import MAP_ORIGIN, MAP_RESOLUTION, MAP_SIZE
+    from patrol.gridmap import OccupancyMap
+
+    n = int(round(MAP_SIZE / MAP_RESOLUTION))
+    n_bins = 360
+    step = 2.0 * math.pi / n_bins
+    ranges = np.full(n_bins, np.nan, dtype=np.float32)
+    for k in range(0, n_bins, 9):
+        ranges[k] = 1.5
+    # completely blank map (before any mapping): never a red dot
+    blank = OccupancyMap(occ=np.zeros((n, n), dtype=bool), unknown=np.ones((n, n), dtype=bool),
+                         resolution=MAP_RESOLUTION, origin=MAP_ORIGIN)
+    per_blank = ScanPerception(blank, memory_s=0.8)
+    assert per_blank.update((0.0, 0.0, 0.0), ranges, -math.pi, step, sim_time=0.0) == []
+
+    # partially mapped: only a free corridor along +x is known, everything else unknown
+    omap = make_demo_map()
+    omap.occ[:] = False
+    omap.unknown[:] = True
+    r0, c0 = omap.world_to_grid(0.3, 0.4)
+    r1, c1 = omap.world_to_grid(2.0, -0.4)
+    omap.unknown[min(r0, r1):max(r0, r1) + 1, min(c0, c1):max(c0, c1) + 1] = False
+    per = ScanPerception(omap, memory_s=0.8)
+    scan = np.full(n_bins, np.nan, dtype=np.float32)
+    scan[180] = 1.2                                   # (1.2, 0.0) inside mapped free corridor
+    ang_unk = math.atan2(2.0, 0.5)
+    i_unk = int(round((ang_unk + math.pi) / step)) % n_bins
+    scan[i_unk] = math.hypot(0.5, 2.0)                # (0.5, 2.0) lies in the unknown area
+    tracks = per.update((0.0, 0.0, 0.0), scan, -math.pi, step, sim_time=0.1, range_max=6.0)
+    assert len(tracks) == 1
+    assert math.hypot(tracks[0]["x"] - 1.2, tracks[0]["y"]) < 0.25

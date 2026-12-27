@@ -202,6 +202,34 @@ class Navigator:
             self._pending = {"type": "stop"}
             return self.revision
 
+    def rebind_map(self, omap: OccupancyMap, goto_enabled: Optional[bool] = None) -> None:
+        """Hot-swap the occupancy map (e.g. right after saving a freshly built map)."""
+        with self._lock:
+            self.omap = omap
+            if goto_enabled is not None:
+                self.goto_enabled = bool(goto_enabled)
+            self._pending = None
+            self._mission_active = False
+            self._waiting_obstacle = False
+            self._detour_active = False
+            self._detour_sig = None
+            self._last_detour_t = -1e9
+            self._queue = []
+            self._queue_index = 0
+            self._queue_loop = False
+            self._cycles = 0
+            self._completed_legs = 0
+            self.target = None
+            self.path = []
+            self.path_index = 0
+            self._progress = 0.0
+            self._replans = 0
+            self.last_result = None
+            self.status = "idle"
+            self.message = "已切换到新地图，可重新选择目标"
+            self.history.append({"time": time.strftime("%H:%M:%S"), "event": "map_switched",
+                                 "detail": "已切换到新地图"})
+
     def snapshot(self) -> dict:
         with self._lock:
             return {

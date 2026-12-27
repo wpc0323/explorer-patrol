@@ -112,6 +112,9 @@ class ScanPerception:
         self.min_cluster_points = int(min_cluster_points)
         self.tracks: Dict[int, ScanTrack] = {}
         self._next_id = 1
+        # known-free cells of the active map: red dots may only live on top of an
+        # existing map (unknown/unexplored area is NOT a "non-map object")
+        self._free_mask = (~omap.occ) & (~omap.unknown)
         # precompute occupied cell centres once
         occ_rc = np.argwhere(omap.occ)
         self._occ_xy = np.empty((0, 2), dtype=np.float64)
@@ -186,6 +189,10 @@ class ScanPerception:
                angle_increment: Optional[float] = None, sim_time: float = 0.0,
                range_max: Optional[float] = None) -> List[dict]:
         x, y, yaw = pose
+        if not self._free_mask.any():
+            # no map yet (blank unknown grid) -> nothing can be "not on the map"
+            self.tracks.clear()
+            return []
         arr = np.asarray(ranges, dtype=np.float32)
         n = arr.size
         if angle_increment is None:
@@ -201,11 +208,17 @@ class ScanPerception:
             wx = x + np.cos(ang) * r
             wy = y + np.sin(ang) * r
             pts = np.column_stack([wx, wy])
-            # only inside the mapped area
+            # only points inside KNOWN FREE cells of the active map can be red dots:
+            # unknown / unexplored area is just not mapped yet, not a dynamic object
             b = self.omap
-            inside = ((pts[:, 0] >= b.origin[0]) & (pts[:, 0] <= b.origin[0] + b.width * b.resolution) &
-                      (pts[:, 1] >= b.origin[1]) & (pts[:, 1] <= b.origin[1] + b.height * b.resolution))
+            cols = np.floor((pts[:, 0] - b.origin[0]) / b.resolution).astype(np.int64)
+            rows = b.height - 1 - np.floor((pts[:, 1] - b.origin[1]) / b.resolution).astype(np.int64)
+            inside = (rows >= 0) & (rows < b.height) & (cols >= 0) & (cols < b.width)
             pts = pts[inside]
+            if pts.shape[0]:
+                r_in = rows[inside]
+                c_in = cols[inside]
+                pts = pts[self._free_mask[r_in, c_in]]
             if pts.shape[0]:
                 static = self._near_occupied(pts)
                 cand = pts[~static]

@@ -52,7 +52,7 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
   - 保存写入 `maps/waypoints.yaml`（含 `kind / turn_deg / clearance_m / label`）并生成 `maps/waypoints.audit.json`；保存后草稿锁定，点「重新载入已保存」可继续改。机器人仿真一直在运行，标定模式下同样能看到实时位姿、红点与扇形。
 - **建图模式**：手动遥控四足在场地里走一圈，实时生成占据栅格地图（白=空闲、深=障碍、灰=未知），右侧显示已知覆盖率/空闲面积/障碍栅格/扫描帧/轨迹长度。
   - 键盘：`W/↑` 前进、`S/↓` 后退、`A/←` 左转、`D/→` 右转、`Q/E` 左右横移、`空格` 急停；也可以按住屏幕方向按钮（松手或失焦自动停，服务端 0.6 s 看门狗兜底，所有遥控指令同样过影子 rollout 安全防护）。
-  - 点「保存地图」写出 `maps/<名字>.pgm/.yaml`；之后用 `python scripts/run_server.py --map maps/<名字>.yaml` 重启，就能在这张自己扫描的图上标定 + 导航（不是 demo_map 的已知真值）。「清空重建」可重来。
+  - 点「保存地图」写出 `maps/<名字>.pgm/.yaml`，并**立即热切换为当前地图**：不用重启，切到标定/导航模式（或其他已打开的浏览器标签页）直接就是这张新图，自动前往也随即解锁；标定草稿会按新图重新校验（旧点不适用时清空并提示）。「清空重建」可重来。
 
 > 网页轮询 `/api/state`（约 8 Hz），标定操作走 `/api/annotate/*`；局域网内**没有登录鉴权**，请在可信网络使用。
 
@@ -130,7 +130,7 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 - 感知模型：车体中心上方 0.55 m 的虚拟 2D 激光（181 线、360°、量程 6 m、最小 0.22 m），只把 `arena_*` 静态几何计入障碍；命中的动态行人按透明跳过继续打到后面的墙（等价 SLAM 前端滤掉移动物体）；每次扫描还把机身足迹半径 0.38 m 扫为空闲。
 - 栅格更新：标准 log-odds（命中 +0.85、穿越 −0.35、上限 ±4，`occ > 0.35` 判占据；未命中过为未知；其余已扫为自由）。尺寸与 demo 地图一致：160×160 @ 0.05 m，origin (-4,-4)。
 - 网页实时显示：`/api/mapping/state` 返回覆盖率统计、轨迹与 base64 PNG 地图；建图模式下画布切到增量地图并画轨迹。遥控指令通过 `/api/teleop` 以 150 ms 心跳发送，服务端 0.6 s 无更新自动停车，且先经过 `QuadrupedSafetyGuard`。
-- 保存：`POST /api/mapping/save {name}` 写 `maps/<name>.pgm/.yaml`（文件名白名单 `[A-Za-z0-9_-]`）；空图/非法名拒绝。重启 `--map maps/<name>.yaml` 即可在自建图上标定/导航。
+- 保存：`POST /api/mapping/save {name}` 写 `maps/<name>.pgm/.yaml`（文件名白名单 `[A-Za-z0-9_-]`）；空图/非法名拒绝。保存成功后服务端立刻 `reload_map()` 热切换：`PatrolRuntime.omap` / `AnnotationSession` / `Navigator`（`rebind_map`，同时解锁自动前往）全部切到新栅格，`map_version` 自增并通过 `/api/map`、`/api/state` 通知前端重建画布，无需重启。
 - 已知边界：位姿直接取 MuJoCo 真值，没有里程计漂移/回环检测（仿真足够；真狗需要位姿来源）；建图只支持同一块 8 m×8 m 场地范围；不支持从已有地图继续增量更新。
 
 ### 真机传感器链路（ROS2 雷达驱动 → 我们自己的建图/红点）
@@ -139,7 +139,7 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 
 1. `scripts/real_sensor_bridge.py`（系统 python3 + ROS2，只读原始雷达点云）：PointCloud2 → 按机器人静态 TF `base_link→laser_link`（x=0.08418, y=0.0005, z=0.17608, roll=-0.34907, pitch=0, yaw=-1.5708）转到 base_link；按高度带（地面之上 0.06~1.4 m）滤掉地面，投影成 **360 格（1°）2D 距离扫描**（每格取最近点，8 m 上限）→ `POST /api/sensor/scan`。
 2. `patrol/mapping.py::MappingSession.integrate_scan()`：用我们自己的 log-odds 占据栅格消化真实扫描（同一套 `MappingSession`、同一套保存 PGM/YAML 与网页显示）；
-3. `patrol/real_sensors.py::ScanPerception`：扫描端点靠近地图已占用格 → 静态墙忽略；其余落在地图内的端点聚类 + 最近邻跟踪 → 我们自己的红点（0.8 s 未再看到消失），协议与仿真感知一致。
+3. `patrol/real_sensors.py::ScanPerception`：扫描端点靠近地图已占用格 → 静态墙忽略；**只有落在已有地图「已知空闲格」里的端点**才会被聚类 + 最近邻跟踪成我们自己的红点（0.8 s 未再看到消失），协议与仿真感知一致。空白地图（还没建图）或未知区域里**不会出红点**——红点只表示「在已有地图的基础上多出来的、不属于静态地图的东西」。保存新地图后 `ScanPerception` 会按新图重建。
 
 真机运行步骤（两个 SSH 标签页）：
 ```bash
@@ -154,7 +154,7 @@ source ~/robot_controller_release/ros2_packages/setup.bash
     --url http://127.0.0.1:8765/api/sensor/scan
 # 先看桥是否收到点云/扫描格数：可加 --dry-run 只打印统计不发 HTTP
 ```
-流程：`run_real.py` 不传 `--map` 启动空白未知地图 → 网页切「建图模式」手动低速遥控走一圈（我们的栅格实时增长，雷达扫到的非地图物体显示红点）→ 点「保存地图」写 `maps/<name>.pgm/.yaml` → `run_real.py --map maps/<name>.yaml` 重启 → 标定页在自建图上标点 → 加 `--allow-goto` 导航/巡检。
+流程：`run_real.py` 不传 `--map` 启动空白未知地图 → 网页切「建图模式」手动低速遥控（或用物理遥控器）走一圈（我们的栅格实时增长；图还是空白/未知时不出红点，已知空闲区里出现非地图物体才会出红点）→ 点「保存地图」写 `maps/<name>.pgm/.yaml` 并**立即热切换**（无需重启，自动前往解锁）→ 切到标定模式在自建图上标点 → 切到导航模式/循环巡检。下次启动可加 `--map maps/<name>.yaml` 直接载入。
 
 ### 网页与接口（`patrol/server.py`、`web/`）
 
@@ -162,13 +162,13 @@ source ~/robot_controller_release/ros2_packages/setup.bash
 |---|---|---|
 | GET | `/` | 单页（导航模式 + 标定模式） |
 | GET | `/annotate` | 302 跳转到 `/`（兼容旧链接） |
-| GET | `/api/map` | 地图元数据 + 原始栅格（`occ_b64`：0 空闲/1 占用/2 未知；`inflated_b64`：膨胀禁区）+ 相机/吸附/阈值参数 |
-| GET | `/api/state` | 位姿、速度、`obstacles[]`、`fov`、`nav`、`waypoints` |
+| GET | `/api/map` | 地图元数据 + 原始栅格（`occ_b64`：0 空闲/1 占用/2 未知；`inflated_b64`：膨胀禁区）+ 相机/吸附/阈值参数 + `map_version` / `map_name`（热切换后自增，前端据此自动刷新） |
+| GET | `/api/state` | 位姿、速度、`obstacles[]`、`fov`、`nav`、`waypoints`、`map_version`、`map_name` |
 | GET | `/api/annotate/state` | 当前标定草稿：`waypoints[]`、`legs[]`（含 A* 路径）、`total_length_m`、`saved` 等 |
 | GET | `/api/mapping/state` | 建图统计（覆盖率、空闲面积、障碍栅格、扫描帧、轨迹）+ base64 PNG 地图 |
 | POST | `/api/mode {mode}` | 切换服务端模式 `nav / annotate / mapping`（离开 mapping 清除遥控） |
 | POST | `/api/teleop {vx,vy,wz}` | 建图模式手动遥控（0.6 s 看门狗；仅 mapping 模式允许；全零即停） |
-| POST | `/api/mapping/save {name}` / `clear` | 保存 `maps/<name>.pgm/.yaml` / 清空当前建图 |
+| POST | `/api/mapping/save {name}` / `clear` | 保存 `maps/<name>.pgm/.yaml` 并热切换为新地图（返回 `map_version / map_name`）/ 清空当前建图 |
 | POST | `/api/sensor/scan {ranges,angle_min,angle_increment,range_max}` | 真机雷达桥提交 360 格 2D 扫描（null=无回波），供真机建图与红点感知消费 |
 | POST | `/api/goto_point {x,y}` | 前往地图任意点 |
 | POST | `/api/goto_waypoint {name}` | 前往已标定点（点名或标签均可） |
@@ -194,7 +194,8 @@ source ~/robot_controller_release/ros2_packages/setup.bash
 #    unzip -o explorer-patrol-linux.zip -d ~/explorer-patrol-linux
 
 # 3) 先只读运行（只显示位姿/状态，绝不下发运动指令）；不传 --map 时从空白未知地图启动，
-#    不会加载仿真 demo_map（真实环境必须先建图，保存后用 --map maps/<name>.yaml 启动）
+#    不会加载仿真 demo_map（真实环境必须先建图；保存后会自动热切换，无需重启；
+#    下次启动也可用 --map maps/<name>.yaml 直接载入上次保存的图）
 cd ~/explorer-patrol-linux/explorer-patrol
 ~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser --read-only
 #    Windows 浏览器打开 http://192.168.1.20:8765/ ，能看到机械狗位姿箭头与状态
@@ -261,8 +262,8 @@ explorer-patrol/
 - 仿真感知用几何射线模拟理想深度相机，没有噪声、误检；真狗深度图需要标定 raw→米 与真实 FOV（`patrol/config.py` 改 `CAM_*` 即可）。
 - 移动障碍物由脚本驱动、几何为 mocap 圆柱；动态避障目前是「当前障碍位置画禁行圆 A* 绕行 + 近距停车等待 + 影子 rollout 兜底」，不含对障碍物未来轨迹的预测（真机感知有延迟时需再加预测/速度障碍法）。
 - 标定遵循旧 `annotate_waypoints.py` 的顺序追加模型（撤销/清空/重载）；不支持把点插到序列中间或拖动改位置。
-- 建图目前只覆盖演示场地 8 m×8 m 范围，位姿是仿真真值（无漂移），没有回环检测；保存的新地图需重启加 `--map maps/<name>.yaml` 生效（不做热切换）；动态障碍在建图时被忽略。
-- 真机模式：不传 `--map` 时用空白未知地图启动（**不会**默认加载仿真 demo_map），未知环境必须先建图；自动前往默认关闭（地图与真实场地一致后加 `--allow-goto`）；真机建图/动态红点尚未接入真实深度/激光数据流（下一步用 `dog_deps/` 里的 DDS 中间件订阅 `camera2/image_depth` 接入我们自己的 `MappingSession`/感知）；`RealQuadruped` 假定 `velocity_sequence` 为阻塞调用（已核对本机 SDK `execute` 为流式阻塞到 `is_final`，成立）；SDK `pos_body/ori_body` 的坐标系/漂移需现场标定。
+- 建图目前只覆盖演示场地 8 m×8 m 范围，位姿是仿真真值（无漂移），没有回环检测；保存的新地图会立即热切换生效（`map_version` 变化，前端重建画布）；动态障碍在建图时被忽略；红点只在已有地图的已知空闲区里检测（空图/未知区域不出红点）。
+- 真机模式：不传 `--map` 时用空白未知地图启动（**不会**默认加载仿真 demo_map），未知环境必须先建图；自动前往默认关闭（地图与真实场地一致后加 `--allow-goto`，或保存建图结果后自动解锁）；真机建图与红点已通过 `scripts/real_sensor_bridge.py` 接入 MID-360 雷达（ROS2 `custom_msg/msg/LivoxPointcloud`），深度相机 `camera2/image_depth` 暂未接入；`RealQuadruped` 假定 `velocity_sequence` 为阻塞调用（已核对本机 SDK `execute` 为流式阻塞到 `is_final`，成立）；SDK `pos_body/ori_body` 的坐标系/漂移需现场标定。
 - 速度标定基于官方 ONNX 策略在当前模型上的实测，换策略/换模型需要重新标 `patrol/navigator.py` 顶部常量。
 
 ## 致谢与许可
