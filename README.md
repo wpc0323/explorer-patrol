@@ -1,4 +1,4 @@
-# 「灵犬巡迹」 explorer-patrol
+# 「机械狗巡迹」 explorer-patrol
 
 DOBOT Explorer 四足机器人的**动态建图、标点导航与循环巡检**项目（MuJoCo 仿真 + 真机 + 局域网单页网页）。
 
