@@ -254,9 +254,10 @@ class ScanPerception:
             del self.tracks[tid]
 
         out = []
-        for tid in sorted(self.tracks):
+        # display ids are compact 1..N (max id == number of visible red dots)
+        for eid, tid in enumerate(sorted(self.tracks), start=1):
             tr = self.tracks[tid]
             age = max(0.0, sim_time - tr.last_seen)
-            out.append({"id": tid, "x": round(tr.x, 3), "y": round(tr.y, 3),
+            out.append({"id": eid, "x": round(tr.x, 3), "y": round(tr.y, 3),
                         "age": round(age, 3), "fading": age > 0.12})
         return out

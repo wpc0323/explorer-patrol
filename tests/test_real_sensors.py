@@ -154,3 +154,32 @@ def test_scan_perception_no_red_dots_without_map_or_in_unknown_area():
     tracks = per.update((0.0, 0.0, 0.0), scan, -math.pi, step, sim_time=0.1, range_max=6.0)
     assert len(tracks) == 1
     assert math.hypot(tracks[0]["x"] - 1.2, tracks[0]["y"]) < 0.25
+
+
+def test_scan_red_dot_ids_are_compact():
+    omap = make_demo_map()
+    per = ScanPerception(omap, memory_s=0.8)
+    n = 360
+    step = 2.0 * math.pi / n
+
+    def scan_at(points):
+        ranges = np.full(n, np.nan, dtype=np.float32)
+        for (x, y) in points:
+            ang = math.atan2(y, x)
+            idx = int(round((ang + math.pi) / step)) % n
+            ranges[idx] = math.hypot(x, y)
+        return ranges
+
+    both = scan_at([(1.2, 0.4), (1.2, -0.4)])
+    t1 = per.update((0.0, 0.0, 0.0), both, -math.pi, step, sim_time=0.0, range_max=6.0)
+    assert [t["id"] for t in t1] == [1, 2]
+    # one dot gone (and the other re-seen after memory expiry) -> remaining is #1
+    t2 = per.update((0.0, 0.0, 0.0), scan_at([(1.2, -0.4)]), -math.pi, step, sim_time=1.2,
+                    range_max=6.0)
+    assert len(t2) == 1 and t2[0]["id"] == 1
+    # all gone, then a fresh dot appears -> numbering restarts at #1
+    t3 = per.update((0.0, 0.0, 0.0), scan_at([]), -math.pi, step, sim_time=2.1, range_max=6.0)
+    assert t3 == []
+    t4 = per.update((0.0, 0.0, 0.0), scan_at([(1.3, 0.0)]), -math.pi, step, sim_time=2.2,
+                    range_max=6.0)
+    assert len(t4) == 1 and t4[0]["id"] == 1
