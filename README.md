@@ -1,24 +1,36 @@
-# explorer-patrol
+# 「灵犬巡迹」 explorer-patrol
 
-DOBOT Explorer 四足机器人的**动态标点导航**项目（仿真 + 局域网网页）。
+DOBOT Explorer 四足机器人的**动态建图、标点导航与循环巡检**项目（MuJoCo 仿真 + 真机 + 局域网单页网页）。
 
 > 本项目是全新仓库。旧的 `wpc0323/embody-mujoco`（LIMO 四轮巡检）只作为思路参考，没有修改其代码；
 > 标定功能按该仓库 `scripts/annotate_waypoints.py` 的完整能力在新项目中重写（见 `patrol/annotation.py`）。
 > 四足模型与行走策略来自越疆官方仓库 `Dobot-Team/dobot_rover_simulation`（详见文末致谢）。
+>
+> **新成员上手 / 交接请先读 [`docs/HANDOVER.md`](docs/HANDOVER.md)**（环境、真机流程、代码地图、排障手册与 TODO）；本 README 主要介绍功能与原理。
 
-## 这个项目现在能做什么（S1–S3 仿真闭环）
+## 界面预览
+
+| 单页 Web 三模式（仿真：导航 / 标定 / 建图） | 真机自建图（建图模式，已知覆盖 33.2%） |
+|---|---|
+| ![单页主界面](docs/images/ui_main_page.png) | ![真机建图模式](docs/images/real_mapping_mode.png) |
+
+| 真机 DOBOT Explorer | 系统总体架构 |
+|---|---|
+| ![机械狗](docs/images/real_dog.jpg) | ![总体架构](docs/images/architecture_overview.png) |
+
+## 这个项目现在能做什么（仿真 + 真机）
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| **S1** 单页网页：控制 + 标定在同一页，局域网访问，实时显示狗位姿 | ✅ 仿真完成 | 一个页面 `/`：顶栏切换「导航模式 / 标定模式」；服务默认监听 `0.0.0.0:8765`，同一局域网的电脑用浏览器即可访问；`/annotate` 自动跳回主页 |
+| **S1** 单页网页：控制 + 标定在同一页，局域网访问，实时显示狗位姿 | ✅ 仿真 + 真机 | 一个页面 `/`：顶栏切换「导航模式 / 标定模式 / 建图模式」；服务默认监听 `0.0.0.0:8765`，同一局域网的电脑用浏览器即可访问（真机走有线 `192.168.1.20` 或 WiFi）；`/annotate` 自动跳回主页 |
 | **S2** 地图任意选点 →「前往」+ 循环巡检队列 | ✅ 仿真完成 | 导航模式下点击地图任意安全位置或标定点 → A* 规划 → 四足闭环行走 → 到点停稳（误差约 0.22 m），支持「立即停止」、动态障碍绕行/停车等待、预测式安全防护；右侧「循环巡检队列」可勾选/按顺序加入多个标定点（允许重复），勾上「循环执行」后到末尾自动回到第一个继续，直到「立即停止」，并显示当前第几个 / 已完成段数 / 第几轮（按旧仓库多目标队列循环模式实现） |
 | **S3** 动态障碍红点 + 深度相机视野扇形 | ✅ 仿真完成 | 移动障碍物（人形圆柱）在场景中走动；仿真深度相机按 86° FOV / 4 m 做射线扫描，只把「不属于静态地图的物体」跟踪成红点；离开视野约 0.8 s 后消失；网页画出随狗朝向转动的扇形 |
-| **避障与安全防护**（参考旧仓库思路移植） | ✅ 仿真完成 | ① 影子 rollout 安全防护 `QuadrupedSafetyGuard`（源自旧仓库 `RolloutSafetyGuard`）：把真实 MuJoCo 状态复制到影子 `MjData`，连同 PD 与 ONNX 策略试跑 10 个控制步（0.2 s），若撞静态/动态几何、净距 < 0.26 m、机身过低或出界就依次降速 65%→40%→20%→原地转向→停车；② 动态障碍不再只是停等：挡路时用 A* 在障碍周围画出临时禁行圆绕行，绕不过或贴近 < 0.78 m 才停车等待，障碍离开后自动回到原路线 |
+| **避障与安全防护**（参考旧仓库思路移植） | ✅ 仿真完成（真机有基本限幅/看门狗） | ① 影子 rollout 安全防护 `QuadrupedSafetyGuard`（源自旧仓库 `RolloutSafetyGuard`）：把真实 MuJoCo 状态复制到影子 `MjData`，连同 PD 与 ONNX 策略试跑 10 个控制步（0.2 s），若撞静态/动态几何、净距 < 0.13 m（与 0.17 m 膨胀带配套）、机身过低或出界就依次降速 65%→40%→20%→原地转向→停车；② 动态障碍不再只是停等：挡路时用 A* 在障碍周围画出临时禁行圆绕行，绕不过或贴近 < 0.78 m 才停车等待，障碍离开后自动回到原路线；③ 真机侧：速度限幅、0.6 s 指令超时看门狗、0.8 s 速度分块、只读模式与默认关闭自动前往 |
 | **标定工具**（按旧仓库 `annotate_waypoints.py` 完整移植） | ✅ 仿真完成 | 膨胀禁区粉色图层 + 世界网格；点击顺序加点、安全格吸附（`snap_radius=0.12`）；每步 A* 连通 + 闭环校验并画出 A* 路径；自动分类 `start / turn / pass`（默认转角阈值 30°）、显示转角与净距；标签唯一性校验；撤销(Z)/清空(C)/保存(S) 快捷键；保存写入 YAML + `.audit.json` 并锁定草稿，可「重新载入已保存」继续编辑 |
-| **手动建图（建图模式）**（按旧仓库 Gazebo 建图流程在本项目内重写） | ✅ 仿真完成 | 顶栏「建图模式」：WASD/方向键（或屏幕方向按钮）手动遥控四足，Q/E 横移、空格急停；机器人顶部虚拟 360° 激光（181 线/6 m/8 Hz）实时扫图，按 log-odds 累积成占据栅格（空闲/障碍/未知，动态行人按透明忽略，机身足迹扫为空闲）；网页实时显示增量地图、轨迹与覆盖率；可保存为 ROS 格式 `maps/<name>.pgm/.yaml`，重启加 `--map maps/<name>.yaml` 即可用新图标定和导航 |
-| **S5 前哨** 真狗探测包 | ✅ 脚本/清单就绪，待上机 | `scripts/probe/`：只读探测高层 SDK 位姿、低层 DDS 深度流、MID-360 取数路线 |
-| **实机模式**（`scripts/run_real.py` + `patrol/real_backend.py`） | ✅ 代码完成，待在狗上验证 | 只使用官方本体 SDK `dobot_quad`（gRPC `192.168.5.2:50051`）：`get_state()` 读位姿、`velocity_sequence` 分块下发速度；**不使用**官方导航服务(50052)/官方地图/ROS 栈。我们自己的网页、标定、A*、导航、动态绕行全部复用。默认 `--read-only` 只读位姿、默认禁用自动前往（`--allow-goto` 才开）；真机建图/红点待接深度或激光数据流 |
-| 真狗建图/感知实车 | ⏳ 待传感器链路 | 位姿+遥控链路先用本体 SDK 跑通；深度 DDS / MID-360 数据再接入我们自己的 `MappingSession`/感知 |
+| **手动建图（建图模式）**（按旧仓库 Gazebo 建图流程在本项目内重写） | ✅ 仿真 + 真机 | 顶栏「建图模式」：WASD/方向键（或屏幕方向按钮）手动遥控四足，Q/E 横移、空格急停；仿真用机器人顶部虚拟 360° 激光（181 线/6 m/8 Hz），真机用 MID-360 雷达 360 格扫描，按 log-odds 累积成占据栅格（空闲/障碍/未知，动态行人按透明忽略，机身足迹扫为空闲）；网页实时显示增量地图、轨迹与覆盖率；保存为 ROS 格式 `maps/<name>.pgm/.yaml` 后**立即热切换为当前地图**（无需重启，标定/导航直接可用），下次启动也可加 `--map maps/<name>.yaml` 载入 |
+| 历史资料：真狗探测脚本 | 🗂 仅作参考 | `scripts/probe/`：早期只读探测高层 SDK 位姿、DDS 深度与 MID-360 的脚本与记录；现已被 `run_real.py` + `real_sensor_bridge.py` 取代 |
+| **实机模式**（`scripts/run_real.py` + `patrol/real_backend.py`） | ✅ 已在真机验证 | 只使用官方本体 SDK `dobot_quad`（gRPC `192.168.5.2:50051`）：`get_state()` 读位姿、`velocity_sequence` 分块下发速度；**不使用**官方导航服务(50052)/官方地图/FAST-LIO。我们自己的网页、标定、A*、导航全部复用。`--read-only` 只读位姿；自动前往默认关闭（`--allow-goto` 才开，保存地图热切换后自动解锁）；实测标定后修复了网页遥控「只偏不走」（默认 `--speed 0.35 --speed-ratio 70`，0.8 s 分块，最小线速度 0.30，自动确保 WALK） |
+| 真机激光建图 + 红点 + 热切换 | ✅ 已在真机验证 | `scripts/real_sensor_bridge.py` 把 MID-360 自定义点云（`custom_msg/msg/LivoxPointcloud`）投影为 360 格扫描 → 自有 `MappingSession.integrate_scan()` 建图（真机实测 136 帧 18.7% → 33.2%、空闲 18.94 m²、914 障碍格）→ 保存后立即热切换；`ScanPerception` 只在已有地图的已知空闲区内部检测动态障碍红点（无图/未知区域不出红点，编号恒为 `1..N`） |
 
 ## 快速开始
 
@@ -98,7 +110,7 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 - `QuadrupedSafetyGuard(robot, omap, horizon_steps=10, min_clearance=0.13, min_height=0.20)`：
   - 每个控制周期把真实 `MjData` 用 `mj_copyData` 复制到影子数据，保存真实策略的 `action / target_mj / counter`；
   - 影子中按与真实机器人完全一致的循环推进：`decimation=4` 个 5 ms 物理步（PD 力矩）+ 一次 ONNX 策略推理，共 `horizon_steps` 个控制步（0.2 s）；
-  - 任一物理子步出现以下情况判为不安全：与 `arena_*` / `dyn_*` 几何接触、机身 `z < 0.20 m`、位置净距 `< 0.26 m`；
+  - 任一物理子步出现以下情况判为不安全：与 `arena_*` / `dyn_*` 几何接触、机身 `z < 0.20 m`、位置净距 `< 0.13 m`；
   - 期望指令不安全时按阶梯回退：平移 ×0.65 / ×0.40 / ×0.20（保持转向）→ 原地转向 `(0,0,wz)` → 停车 `(0,0,0)`，返回第一个安全候选；`events` 按「连续介入段」计数，不按 tick 膨胀；
   - 实测开销：正常巡航约 76× 实时，贴着墙被连续拦截时约 11.7× 实时（实时服务只需 1×）。`scripts/run_server.py --no-guard` 可关闭对比。
 
@@ -209,8 +221,8 @@ cd ~/explorer-patrol-linux/explorer-patrol
 说明：
 - `patrol/real_backend.py::RealQuadruped` 启动时把 SDK 初始 `pos_body/ori_body` 归零到我们地图原点；后台线程约 10 Hz 读 `get_state()`，把最新速度指令按 0.8 s 的 `velocity_sequence(..., stand_down_after=False)` 分块下发；运动前若状态不是 WALK 会先调用 `walk()`；RL 步态对很小的速度指令只做重心偏移不迈步，所以非零平移指令会被抬到下限 `min_linear=0.30 m/s`（保持方向）；默认 `speed_ratio=70`；命令超过 0.6 s 未更新就发零速度块原地站立；速度限幅 vx ±0.35 m/s、vy ±0.30 m/s、wz ±0.6 rad/s。
 - `Navigator(real_units=True)` 直接用物理单位（m/s、rad/s）下指令；`goto_enabled=False` 时所有「前往」请求直接拒绝并提示（因为当前加载的地图必须先和真实场地一致）。
-- 真机模式下**建图模式 = 手动遥控 + 位姿显示**；`MappingSession` 的真机扫描（深度/激光数字流）尚未接入——等确认传感器链路后，把真实扫描喂给同一套 `MappingSession` 即可，不需要改网页协议。
-- 真机模式只依赖 `numpy / PyYAML / grpcio / dobot_quad`，不会 import `mujoco / onnxruntime / scipy`（`gridmap` 在无 scipy 时自动用内置 Dijkstra 距离变换）。
+- 真机建图与红点已接入 MID-360 雷达：`scripts/real_sensor_bridge.py` 把 360 格 2D 扫描 POST 到 `/api/sensor/scan`，`run_real.py` 在建图模式下喂给 `MappingSession.integrate_scan()`，同时喂给 `ScanPerception` 检测红点；保存地图后自动热切换并重建感知器。**RealSense 深度相机（`/camera/camera2/image_depth`）尚未接入真机红点感知**，目前真机红点仅依赖激光扫描差分。
+- 真机模式只依赖 `numpy / PyYAML / grpcio / dobot_quad`，不会 import `mujoco / onnxruntime / scipy`（`gridmap` 在无 scipy 时自动用内置 Dijkstra 距离变换）。详细真机环境、启动命令、拔网线/WiFi 流程、速度标定与排障见 [`docs/HANDOVER.md`](docs/HANDOVER.md)。
 
 ## 自动测试
 
@@ -230,12 +242,16 @@ python -m pytest -q tests
 
 ```
 explorer-patrol/
+├─ README.md               项目总览与原理
+├─ docs/
+│  ├─ HANDOVER.md          交接 / 上手手册（环境、真机流程、代码地图、排障、TODO）
+│  └─ images/              README 与文档用截图 / 架构图
 ├─ assets/dobot_quad/      官方四足 MuJoCo 模型 + STL + ONNX 策略 + 原始 yaml
 ├─ patrol/
 │  ├─ arena.py             场地（静态墙/柱 + 动态障碍轨迹 + 起点 + 相机参数）
 │  ├─ config.py            路径与常量
-│  ├─ gridmap.py           PGM/YAML、膨胀、A*、视线压缩
-│  ├─ waypoints.py         标定点数据结构、标签规范化
+│  ├─ gridmap.py           PGM/YAML、膨胀、净距、A*(禁行圆)、视线压缩、吸附
+│  ├─ waypoints.py         标定点数据结构、标签规范化、WaypointStore
 │  ├─ annotation.py        标定会话（旧 annotate_waypoints 完整逻辑）+ YAML/审计导出
 │  ├─ scene.py             运行时 MuJoCo 场景拼装
 │  ├─ robot.py             四足仿真 + ONNX 策略封装
@@ -245,27 +261,29 @@ explorer-patrol/
 │  ├─ safety.py            影子 rollout 预测式安全防护（四足版 RolloutSafetyGuard）
 │  ├─ real_backend.py      真机后端：dobot_quad 本体 SDK 读位姿 + 分块 velocity_sequence
 │  ├─ navigator.py         任务状态机 + 纯追踪 + 动态绕行/停车 + 防护接入 + 真机单位/禁用前往
-│  └─ server.py            HTTP 服务与 API
-├─ web/                    control.html（合并单页）/ common.js / style.css
-├─ maps/                   demo_map.pgm|yaml、waypoints.yaml
+│  └─ server.py            HTTP 服务、PatrolRuntime、地图热切换 reload_map
+├─ web/                    control.html（三模式单页）/ common.js / style.css
+├─ maps/                   demo_map.pgm|yaml、waypoints.yaml（真机保存的地图也写这里）
 ├─ scripts/
 │  ├─ make_demo_map.py
 │  ├─ run_server.py        仿真模式（MuJoCo + ONNX）
-│  ├─ run_real.py          真机模式（本体 SDK，无 MuJoCo）
-│  ├─ real_sensor_bridge.py 真机雷达桥（ROS2 PointCloud2 → /api/sensor/scan，系统 python3）
-│  └─ probe/               真狗探测脚本、清单、结果模板
-└─ tests/
+│  ├─ run_real.py          真机模式（本体 SDK + 雷达扫描，无 MuJoCo）
+│  ├─ real_sensor_bridge.py 真机雷达桥（ROS2 Livox 点云 → /api/sensor/scan，系统 python3）
+│  └─ probe/               早期真狗探测脚本、清单、结果模板
+└─ tests/                  68 个自动测试（仿真 / 假 SDK / 离线点云）
 ```
 
 ## 已知限制与下一步
 
-- 这是**仿真**版本：真狗适配层（SDK 运动 / 位姿 / 深度流）尚未实现，等 `scripts/probe/` 的探测结论（位姿漂移、深度可用性、MID-360 能否从 LAN 取数）再定路线。
-- 仿真感知用几何射线模拟理想深度相机，没有噪声、误检；真狗深度图需要标定 raw→米 与真实 FOV（`patrol/config.py` 改 `CAM_*` 即可）。
-- 移动障碍物由脚本驱动、几何为 mocap 圆柱；动态避障目前是「当前障碍位置画禁行圆 A* 绕行 + 近距停车等待 + 影子 rollout 兜底」，不含对障碍物未来轨迹的预测（真机感知有延迟时需再加预测/速度障碍法）。
-- 标定遵循旧 `annotate_waypoints.py` 的顺序追加模型（撤销/清空/重载）；不支持把点插到序列中间或拖动改位置。
-- 建图目前只覆盖演示场地 8 m×8 m 范围，位姿是仿真真值（无漂移），没有回环检测；保存的新地图会立即热切换生效（`map_version` 变化，前端重建画布）；动态障碍在建图时被忽略；红点只在已有地图的已知空闲区里检测（空图/未知区域不出红点）。
-- 真机模式：不传 `--map` 时用空白未知地图启动（**不会**默认加载仿真 demo_map），未知环境必须先建图；自动前往默认关闭（地图与真实场地一致后加 `--allow-goto`，或保存建图结果后自动解锁）；真机建图与红点已通过 `scripts/real_sensor_bridge.py` 接入 MID-360 雷达（ROS2 `custom_msg/msg/LivoxPointcloud`），深度相机 `camera2/image_depth` 暂未接入；`RealQuadruped` 假定 `velocity_sequence` 为阻塞调用（已核对本机 SDK `execute` 为流式阻塞到 `is_final`，成立）；SDK `pos_body/ori_body` 的坐标系/漂移需现场标定。
-- 速度标定基于官方 ONNX 策略在当前模型上的实测，换策略/换模型需要重新标 `patrol/navigator.py` 顶部常量。
+- 真机定位目前只来自本体 SDK 里程计（`pos_body/ori_body`），没有扫描匹配 / 回环检测，长时间行走会漂移；建图范围固定 8 m×8 m（160×160 @0.05 m），不支持在已有地图上增量延伸。
+- 真机红点只依赖 MID-360 二维扫描与地图差分，缺少高度与语义信息；RealSense 435i 深度相机（`/camera/camera2/image_depth`）尚未接入；低矮、透明、严重遮挡物体的检出能力有限。
+- 真机未启用影子 rollout 防护（`guard=None`），安全依靠只读默认、`goto` 默认关闭、速度限幅、0.6 s 看门狗、0.8 s 分块与物理遥控器急停；`velocity_sequence` 为阻塞调用，紧急停止需用物理遥控器。
+- 仿真感知用几何射线模拟理想深度相机，没有噪声与误检；动态避障是「当前障碍位置画禁行圆 A* 绕行 + 近距停车等待 + 影子 rollout 兜底」，暂未做对未来轨迹的预测。
+- 标定遵循旧 `annotate_waypoints.py` 的顺序追加模型（撤销/清空/重载）；不支持把点插到序列中间、拖拽排序或拖动改位置；巡检队列运行中不支持插入新点。
+- 真机服务需手动 nohup 启动（无 systemd 自启）；网页无登录鉴权（仅限可信局域网）；WiFi 为临时配置，用完应在狗上删除本机保存的连接配置。真机地图散点尚未做形态学清理。
+- 真机模式：不传 `--map` 时用空白未知地图启动（**不会**默认加载仿真 demo_map），未知环境必须先建图；保存地图后立即热切换并自动解锁自动前往；`RealQuadruped` 假定 `velocity_sequence` 为阻塞调用（已核对本机 SDK `execute` 为流式阻塞到 `is_final`，成立）。
+- 仿真速度标定基于官方 ONNX 策略在当前模型上的实测，换策略/换模型需要重新标定 `patrol/navigator.py` 顶部常量；真机速度参数依据实测（见 `docs/HANDOVER.md` 第 3.5 节）不要随意降回低值。
+- 更完整的限制清单与建议 TODO 见 [`docs/HANDOVER.md`](docs/HANDOVER.md) 第 9 节。
 
 ## 致谢与许可
 
