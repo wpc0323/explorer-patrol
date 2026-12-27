@@ -148,6 +148,58 @@ class MappingSession:
             self.last_scan_t = robot.sim_time
             return True
 
+    def _update_vec(self, xs: np.ndarray, ys: np.ndarray, delta: float) -> None:
+        """Vectorised log-odds update for many sample points (free: delta<0, hit: delta>0)."""
+        if xs.size == 0:
+            return
+        cols = np.floor((xs - self.origin[0]) / self.resolution).astype(np.int64)
+        rows = self.height - 1 - np.floor((ys - self.origin[1]) / self.resolution).astype(np.int64)
+        inside = (rows >= 0) & (rows < self.height) & (cols >= 0) & (cols < self.width)
+        rows = rows[inside]
+        cols = cols[inside]
+        if rows.size == 0:
+            return
+        flat = rows * self.width + cols
+        uniq, counts = np.unique(flat, return_counts=True)
+        ur = uniq // self.width
+        uc = uniq % self.width
+        self.log_odds[ur, uc] = np.clip(self.log_odds[ur, uc] + delta * counts, -MAX_LOGODDS, MAX_LOGODDS)
+        self.seen[ur, uc] = True
+
+    def integrate_scan(self, x: float, y: float, yaw: float, ranges, angle_min: float = -math.pi,
+                       angle_increment: Optional[float] = None, range_max: float = LIDAR_RANGE_M,
+                       add_trail: bool = True) -> None:
+        """Integrate a real 2D range scan (one range per angle, NaN/<=0 = no return).
+
+        Used by the real-robot pipeline (ROS2 lidar bridge -> /api/sensor/scan):
+        free cells are carved along each ray, the endpoint becomes an occupied cell.
+        """
+        arr = np.asarray(ranges, dtype=np.float32)
+        n = arr.size
+        if n == 0:
+            return
+        if angle_increment is None:
+            angle_increment = 2.0 * math.pi / n
+        valid = np.isfinite(arr) & (arr > 0.08)
+        with self.lock:
+            self._mark_disc_free(x, y, CLEAR_DISC_M)
+            if valid.any():
+                idx = np.where(valid)[0]
+                rr = np.minimum(arr[idx].astype(np.float64), float(range_max))
+                ang = yaw + angle_min + idx * angle_increment
+                ca, sa = np.cos(ang), np.sin(ang)
+                max_r = float(rr.max())
+                ds = np.arange(max(LIDAR_MIN_RANGE_M * 0.5, 0.10), max_r, self.resolution * 1.5)
+                if ds.size:
+                    mask = ds[None, :] < (rr[:, None] - 0.08)
+                    dx = ca[:, None] * ds[None, :]
+                    dy = sa[:, None] * ds[None, :]
+                    self._update_vec(x + dx[mask], y + dy[mask], -FREE_LOGODDS)
+                self._update_vec(x + ca * rr, y + sa * rr, HIT_LOGODDS)
+            self.scans += 1
+            if add_trail and (not self.trail or math.hypot(x - self.trail[-1][0], y - self.trail[-1][1]) >= 0.10):
+                self.trail.append((round(x, 3), round(y, 3)))
+
     def record_pose(self, x: float, y: float) -> None:
         """Used only by tests to place a scan pose without stepping physics."""
         with self.lock:

@@ -1,0 +1,248 @@
+"""Real-sensor helpers for our own mapping / perception (no official SLAM/nav).
+
+Data path on the robot:
+  ROS2 lidar driver (/livox_Lidar_node/xyz/pointcloud, PointCloud2)
+    -> scripts/real_sensor_bridge.py  (system python3 + rclpy)
+    -> 360-bin 2D scan in base_link XY
+    -> POST /api/sensor/scan
+    -> MappingSession.integrate_scan()      (our occupancy grid)
+    -> ScanPerception.update()              (our dynamic-obstacle red dots)
+
+Only pure numpy is needed here so the real-robot venv works without scipy/mujoco.
+"""
+from __future__ import annotations
+
+import math
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from .gridmap import OccupancyMap
+
+# Static TF base_link -> laser_link (from robot systemd static_transform_publisher)
+LASER_TF = {
+    "x": 0.08418, "y": 0.0005, "z": 0.17608,
+    "roll": -0.34906585, "pitch": 0.0, "yaw": -1.57079633,
+}
+# base_link -> base_footprint is z = -0.40, so ground is at base_link z = -0.40
+BASE_LINK_GROUND_Z = -0.40
+
+
+def _rot_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """Extrinsic XYZ rotation: R = Rz(yaw) @ Ry(pitch) @ Rx(roll)."""
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+    rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+    return rz @ ry @ rx
+
+
+def lidar_points_to_scan(points_laser: np.ndarray, mount: dict = None, n_bins: int = 360,
+                         range_max: float = 8.0, min_height: float = 0.06,
+                         max_height: float = 1.4, min_range: float = 0.15,
+                         ground_z: float = BASE_LINK_GROUND_Z) -> np.ndarray:
+    """Project 3D lidar points (laser frame) into a 360-bin 2D range scan in base_link XY.
+
+    Points are moved into base_link using the static mount TF, ground points are
+    dropped by a height band, and the minimum range per 1-degree bin is kept.
+    Returns float32 array of length n_bins with NaN for bins without a return.
+    """
+    mount = mount or LASER_TF
+    pts = np.asarray(points_laser, dtype=np.float64)
+    if pts.size == 0:
+        return np.full(n_bins, np.nan, dtype=np.float32)
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    if pts.shape[0] == 0:
+        return np.full(n_bins, np.nan, dtype=np.float32)
+    rot = _rot_matrix(mount["roll"], mount["pitch"], mount["yaw"])
+    trans = np.array([mount["x"], mount["y"], mount["z"]], dtype=np.float64)
+    base = pts @ rot.T + trans
+    height = base[:, 2] - ground_z
+    keep = (height >= min_height) & (height <= max_height)
+    if not keep.any():
+        return np.full(n_bins, np.nan, dtype=np.float32)
+    xy = base[keep, :2]
+    rng = np.hypot(xy[:, 0], xy[:, 1])
+    ang = np.arctan2(xy[:, 1], xy[:, 0])
+    ok = (rng >= min_range) & (rng <= range_max)
+    if not ok.any():
+        return np.full(n_bins, np.nan, dtype=np.float32)
+    ang = ang[ok]
+    rng = rng[ok]
+    idx = np.floor((ang + math.pi) / (2.0 * math.pi) * n_bins).astype(np.int64) % n_bins
+    out = np.full(n_bins, np.inf, dtype=np.float32)
+    np.minimum.at(out, idx, rng.astype(np.float32))
+    out[np.isinf(out)] = np.nan
+    return out
+
+
+class ScanTrack:
+    __slots__ = ("id", "x", "y", "last_seen", "first_seen")
+
+    def __init__(self, tid: int, x: float, y: float, t: float):
+        self.id = tid
+        self.x = x
+        self.y = y
+        self.last_seen = t
+        self.first_seen = t
+
+
+class ScanPerception:
+    """Dynamic obstacles from 2D scans + our static map (own implementation).
+
+    Scan endpoints close to an occupied map cell are static structure and are
+    ignored. Remaining endpoints inside the mapped area are clustered and tracked
+    as "non-map objects" (red dots); tracks unseen for ``memory_s`` disappear.
+    """
+
+    def __init__(self, omap: OccupancyMap, memory_s: float = 0.8,
+                 map_tol_m: float = 0.22, cluster_gap_m: float = 0.45,
+                 match_dist_m: float = 0.7, max_range_m: float = 6.0,
+                 min_range_m: float = 0.25, min_cluster_points: int = 1):
+        self.omap = omap
+        self.memory_s = float(memory_s)
+        self.map_tol_m = float(map_tol_m)
+        self.cluster_gap_m = float(cluster_gap_m)
+        self.match_dist_m = float(match_dist_m)
+        self.max_range_m = float(max_range_m)
+        self.min_range_m = float(min_range_m)
+        self.min_cluster_points = int(min_cluster_points)
+        self.tracks: Dict[int, ScanTrack] = {}
+        self._next_id = 1
+        # precompute occupied cell centres once
+        occ_rc = np.argwhere(omap.occ)
+        self._occ_xy = np.empty((0, 2), dtype=np.float64)
+        if occ_rc.size:
+            rows = occ_rc[:, 0].astype(np.float64)
+            cols = occ_rc[:, 1].astype(np.float64)
+            self._occ_xy = np.column_stack([
+                omap.origin[0] + (cols + 0.5) * omap.resolution,
+                omap.origin[1] + (omap.height - 1 - rows + 0.5) * omap.resolution,
+            ])
+
+    def reset(self) -> None:
+        self.tracks.clear()
+        self._next_id = 1
+
+    def _near_occupied(self, pts: np.ndarray) -> np.ndarray:
+        """Boolean mask: point lies within map_tol_m of any occupied map cell."""
+        if self._occ_xy.size == 0 or pts.shape[0] == 0:
+            return np.zeros(pts.shape[0], dtype=bool)
+        # grid-bucket the occupied cells for speed (map_tol ~ 0.22 m)
+        tol2 = self.map_tol_m ** 2
+        out = np.zeros(pts.shape[0], dtype=bool)
+        cell = self.omap.resolution
+        occ_r = np.floor((self._occ_xy[:, 0] - self.omap.origin[0]) / cell).astype(np.int64)
+        occ_c = np.floor((self._occ_xy[:, 1] - self.omap.origin[1]) / cell).astype(np.int64)
+        buckets: Dict[Tuple[int, int], List[int]] = {}
+        for i in range(self._occ_xy.shape[0]):
+            buckets.setdefault((int(occ_r[i]), int(occ_c[i])), []).append(i)
+        span = int(math.ceil(self.map_tol_m / cell)) + 1
+        for j in range(pts.shape[0]):
+            pr = int(math.floor((pts[j, 0] - self.omap.origin[0]) / cell))
+            pc = int(math.floor((pts[j, 1] - self.omap.origin[1]) / cell))
+            best = tol2 + 1.0
+            for dr in range(-span, span + 1):
+                for dc in range(-span, span + 1):
+                    idxs = buckets.get((pr + dr, pc + dc))
+                    if not idxs:
+                        continue
+                    d2 = ((self._occ_xy[idxs, 0] - pts[j, 0]) ** 2 +
+                          (self._occ_xy[idxs, 1] - pts[j, 1]) ** 2).min()
+                    if d2 < best:
+                        best = d2
+            out[j] = best <= tol2
+        return out
+
+    @staticmethod
+    def _cluster(points: np.ndarray, gap: float) -> List[np.ndarray]:
+        n = points.shape[0]
+        if n == 0:
+            return []
+        visited = np.zeros(n, dtype=bool)
+        clusters: List[np.ndarray] = []
+        gap2 = gap * gap
+        for i in range(n):
+            if visited[i]:
+                continue
+            stack = [i]
+            visited[i] = True
+            members = [i]
+            while stack:
+                k = stack.pop()
+                d2 = ((points - points[k]) ** 2).sum(axis=1)
+                nbrs = np.where((~visited) & (d2 <= gap2))[0]
+                for nb in nbrs:
+                    visited[nb] = True
+                    stack.append(int(nb))
+                    members.append(int(nb))
+            clusters.append(points[members])
+        return clusters
+
+    def update(self, pose: Tuple[float, float, float], ranges, angle_min: float = -math.pi,
+               angle_increment: Optional[float] = None, sim_time: float = 0.0,
+               range_max: Optional[float] = None) -> List[dict]:
+        x, y, yaw = pose
+        arr = np.asarray(ranges, dtype=np.float32)
+        n = arr.size
+        if angle_increment is None:
+            angle_increment = 2.0 * math.pi / max(1, n)
+        rmax = float(range_max if range_max is not None else self.max_range_m)
+        rmax = min(rmax, self.max_range_m)
+        valid = np.isfinite(arr) & (arr >= self.min_range_m) & (arr <= rmax)
+        estimates: List[Tuple[float, float]] = []
+        if valid.any():
+            idx = np.where(valid)[0]
+            r = arr[idx].astype(np.float64)
+            ang = yaw + angle_min + idx * angle_increment
+            wx = x + np.cos(ang) * r
+            wy = y + np.sin(ang) * r
+            pts = np.column_stack([wx, wy])
+            # only inside the mapped area
+            b = self.omap
+            inside = ((pts[:, 0] >= b.origin[0]) & (pts[:, 0] <= b.origin[0] + b.width * b.resolution) &
+                      (pts[:, 1] >= b.origin[1]) & (pts[:, 1] <= b.origin[1] + b.height * b.resolution))
+            pts = pts[inside]
+            if pts.shape[0]:
+                static = self._near_occupied(pts)
+                cand = pts[~static]
+                for cluster in self._cluster(cand, self.cluster_gap_m):
+                    if cluster.shape[0] < self.min_cluster_points:
+                        continue
+                    estimates.append((float(cluster[:, 0].mean()), float(cluster[:, 1].mean())))
+
+        # associate with existing tracks (nearest neighbour)
+        used = set()
+        for ex, ey in estimates:
+            best_id, best_d = None, self.match_dist_m
+            for tid, tr in self.tracks.items():
+                if tid in used:
+                    continue
+                d = math.hypot(tr.x - ex, tr.y - ey)
+                if d < best_d:
+                    best_id, best_d = tid, d
+            if best_id is None:
+                tid = self._next_id
+                self._next_id += 1
+                self.tracks[tid] = ScanTrack(tid, ex, ey, sim_time)
+                used.add(tid)
+            else:
+                tr = self.tracks[best_id]
+                tr.x = 0.4 * tr.x + 0.6 * ex
+                tr.y = 0.4 * tr.y + 0.6 * ey
+                tr.last_seen = sim_time
+                used.add(best_id)
+
+        expired = [tid for tid, tr in self.tracks.items() if sim_time - tr.last_seen > self.memory_s]
+        for tid in expired:
+            del self.tracks[tid]
+
+        out = []
+        for tid in sorted(self.tracks):
+            tr = self.tracks[tid]
+            age = max(0.0, sim_time - tr.last_seen)
+            out.append({"id": tid, "x": round(tr.x, 3), "y": round(tr.y, 3),
+                        "age": round(age, 3), "fading": age > 0.12})
+        return out

@@ -1,0 +1,107 @@
+import math
+
+import numpy as np
+import pytest
+
+from patrol.gridmap import make_demo_map
+from patrol.mapping import MappingSession
+from patrol.real_sensors import (
+    BASE_LINK_GROUND_Z,
+    LASER_TF,
+    ScanPerception,
+    _rot_matrix,
+    lidar_points_to_scan,
+)
+
+MOUNT_ID = {"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
+
+
+def test_lidar_points_to_scan_bins_and_height_filter():
+    # base_link z: ground is -0.40; obstacles 0.50 m above ground are at z = 0.10
+    pts = np.array([
+        [2.0, 0.0, 0.10],      # east  -> bin 180
+        [0.0, 2.0, 0.10],      # north -> bin 270
+        [2.5, 2.5, 0.10],      # 45 deg -> bin 225
+        [1.0, 0.0, BASE_LINK_GROUND_Z],  # ground point -> dropped
+        [9.0, 0.0, 0.10],      # beyond range_max -> dropped
+    ])
+    scan = lidar_points_to_scan(pts, mount=MOUNT_ID, n_bins=360, range_max=8.0)
+    assert scan.shape == (360,)
+    assert scan[180] == pytest.approx(2.0, abs=1e-3)
+    assert scan[270] == pytest.approx(2.0, abs=1e-3)
+    assert scan[225] == pytest.approx(math.hypot(2.5, 2.5), abs=1e-3)
+    assert math.isnan(scan[0])
+    scan2 = lidar_points_to_scan(np.array([[2.0, 0.0, 0.10], [1.0, 0.0, 0.10]]),
+                                 mount=MOUNT_ID, n_bins=360)
+    assert scan2[180] == pytest.approx(1.0, abs=1e-3)
+
+
+def test_pointcloud2_binary_parser():
+    from types import SimpleNamespace
+    from scripts.real_sensor_bridge import pointcloud2_to_xyz
+
+    pts = np.array([[1.0, 2.0, 0.1], [3.0, 4.0, 0.2], [0.0, 0.0, 0.0]], dtype=np.float32)
+    fields = [SimpleNamespace(name="x", offset=0, datatype=7),
+              SimpleNamespace(name="y", offset=4, datatype=7),
+              SimpleNamespace(name="z", offset=8, datatype=7)]
+    msg = SimpleNamespace(fields=fields, point_step=12, width=3, height=1, data=pts.tobytes())
+    xyz = pointcloud2_to_xyz(msg)
+    assert xyz.shape == (2, 3)          # the all-zero point is dropped
+    assert xyz[0] == pytest.approx([1.0, 2.0, 0.1], abs=1e-5)
+    assert xyz[1] == pytest.approx([3.0, 4.0, 0.2], abs=1e-5)
+
+
+def test_lidar_mount_tf_maps_laser_frame_to_base():
+    rot = _rot_matrix(LASER_TF["roll"], LASER_TF["pitch"], LASER_TF["yaw"])
+    target_base = np.array([2.0, 0.0, 0.10])
+    trans = np.array([LASER_TF["x"], LASER_TF["y"], LASER_TF["z"]])
+    p_laser = (rot.T @ (target_base - trans)).reshape(1, 3)
+    scan = lidar_points_to_scan(p_laser, n_bins=360)
+    assert scan[180] == pytest.approx(2.0, abs=0.02)
+
+
+def test_integrate_scan_builds_occupancy_and_saves(tmp_path):
+    m = MappingSession(out_dir=tmp_path)
+    n = 360
+    ranges = np.full(n, np.nan, dtype=np.float32)
+    ranges[180] = 2.0   # east  -> hit at (2, 0)
+    ranges[90] = 3.0    # north -> hit at (0, 3)
+    m.integrate_scan(0.0, 0.0, 0.0, ranges, -math.pi, 2.0 * math.pi / n)
+    st = m.state()
+    assert st["scans"] == 1 and st["occupied_cells"] >= 2
+    occ, unknown = m.occupancy_arrays()
+    r, c = m.world_to_grid(2.0, 0.0)
+    assert occ[max(0, r - 1):r + 2, max(0, c - 1):c + 2].any()
+    r, c = m.world_to_grid(1.0, 0.0)
+    assert not occ[r, c] and not unknown[r, c]
+    r, c = m.world_to_grid(-2.0, 0.0)
+    assert unknown[r, c]
+    payload, code = m.save("scan_map")
+    assert code == 200 and payload["ok"] is True
+    assert (tmp_path / "scan_map.yaml").is_file()
+
+
+def test_scan_perception_detects_offmap_objects_only():
+    omap = make_demo_map()
+    per = ScanPerception(omap, memory_s=0.8)
+    n = 360
+    step = 2.0 * math.pi / n
+    ranges = np.full(n, np.nan, dtype=np.float32)
+    ranges[180] = 3.8            # east wall (on the map) -> static, no red dot
+    ang = math.atan2(0.6, 1.3)   # an off-map object at (1.3, 0.6)
+    rng = math.hypot(1.3, 0.6)
+    idx = int(round((ang + math.pi) / step)) % n
+    ranges[idx] = rng
+    t1 = per.update((0.0, 0.0, 0.0), ranges, -math.pi, step, sim_time=0.0, range_max=6.0)
+    assert len(t1) == 1
+    assert math.hypot(t1[0]["x"] - 1.3, t1[0]["y"] - 0.6) < 0.25
+    tid = t1[0]["id"]
+    t2 = per.update((0.0, 0.0, 0.0), ranges, -math.pi, step, sim_time=0.2, range_max=6.0)
+    assert len(t2) == 1 and t2[0]["id"] == tid and t2[0]["fading"] is False
+
+    wall_only = np.full(n, np.nan, dtype=np.float32)
+    wall_only[180] = 3.8
+    t3 = per.update((0.0, 0.0, 0.0), wall_only, -math.pi, step, sim_time=0.5, range_max=6.0)
+    assert len(t3) == 1 and t3[0]["fading"] is True
+    t4 = per.update((0.0, 0.0, 0.0), wall_only, -math.pi, step, sim_time=1.5, range_max=6.0)
+    assert t4 == []

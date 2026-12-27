@@ -133,6 +133,29 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 - 保存：`POST /api/mapping/save {name}` 写 `maps/<name>.pgm/.yaml`（文件名白名单 `[A-Za-z0-9_-]`）；空图/非法名拒绝。重启 `--map maps/<name>.yaml` 即可在自建图上标定/导航。
 - 已知边界：位姿直接取 MuJoCo 真值，没有里程计漂移/回环检测（仿真足够；真狗需要位姿来源）；建图只支持同一块 8 m×8 m 场地范围；不支持从已有地图继续增量更新。
 
+### 真机传感器链路（ROS2 雷达驱动 → 我们自己的建图/红点）
+
+这台机器人的传感器（Livox MID-360 点云 5.3 Hz、RealSense 435i 深度/RGB）是 **ROS2 Humble 话题**（`/livox_Lidar_node/xyz/pointcloud`、`/camera/camera2/image_depth` 等），SDK 文档里的 `rt/camera/...` DDS 话题在当前镜像上没有发布者（`cyclonedds ps` 为 0）。我们自己实现了一条传感器桥：
+
+1. `scripts/real_sensor_bridge.py`（系统 python3 + ROS2，只读原始雷达点云）：PointCloud2 → 按机器人静态 TF `base_link→laser_link`（x=0.08418, y=0.0005, z=0.17608, roll=-0.34907, pitch=0, yaw=-1.5708）转到 base_link；按高度带（地面之上 0.06~1.4 m）滤掉地面，投影成 **360 格（1°）2D 距离扫描**（每格取最近点，8 m 上限）→ `POST /api/sensor/scan`。
+2. `patrol/mapping.py::MappingSession.integrate_scan()`：用我们自己的 log-odds 占据栅格消化真实扫描（同一套 `MappingSession`、同一套保存 PGM/YAML 与网页显示）；
+3. `patrol/real_sensors.py::ScanPerception`：扫描端点靠近地图已占用格 → 静态墙忽略；其余落在地图内的端点聚类 + 最近邻跟踪 → 我们自己的红点（0.8 s 未再看到消失），协议与仿真感知一致。
+
+真机运行步骤（两个 SSH 标签页）：
+```bash
+# 标签页 1：我们自己的服务（真机模式）
+cd ~/explorer-patrol-linux/explorer-patrol
+~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser --read-only   # 或去掉 --read-only 低速遥控
+
+# 标签页 2：雷达桥（系统 python3 + ROS2 环境）
+source /opt/ros/humble/setup.bash
+source ~/robot_controller_release/ros2_packages/setup.bash
+/usr/bin/python3 ~/explorer-patrol-linux/explorer-patrol/scripts/real_sensor_bridge.py \
+    --url http://127.0.0.1:8765/api/sensor/scan
+# 先看桥是否收到点云/扫描格数：可加 --dry-run 只打印统计不发 HTTP
+```
+流程：`run_real.py` 不传 `--map` 启动空白未知地图 → 网页切「建图模式」手动低速遥控走一圈（我们的栅格实时增长，雷达扫到的非地图物体显示红点）→ 点「保存地图」写 `maps/<name>.pgm/.yaml` → `run_real.py --map maps/<name>.yaml` 重启 → 标定页在自建图上标点 → 加 `--allow-goto` 导航/巡检。
+
 ### 网页与接口（`patrol/server.py`、`web/`）
 
 | 方法 | 路径 | 说明 |
@@ -146,6 +169,7 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 | POST | `/api/mode {mode}` | 切换服务端模式 `nav / annotate / mapping`（离开 mapping 清除遥控） |
 | POST | `/api/teleop {vx,vy,wz}` | 建图模式手动遥控（0.6 s 看门狗；仅 mapping 模式允许；全零即停） |
 | POST | `/api/mapping/save {name}` / `clear` | 保存 `maps/<name>.pgm/.yaml` / 清空当前建图 |
+| POST | `/api/sensor/scan {ranges,angle_min,angle_increment,range_max}` | 真机雷达桥提交 360 格 2D 扫描（null=无回波），供真机建图与红点感知消费 |
 | POST | `/api/goto_point {x,y}` | 前往地图任意点 |
 | POST | `/api/goto_waypoint {name}` | 前往已标定点（点名或标签均可） |
 | POST | `/api/mission {names:[...], loop:bool}` | 提交巡检队列（按顺序逐点前往；`loop=true` 循环执行直到 `/api/stop`；点名为点名或标签，可重复） |
@@ -190,13 +214,14 @@ cd ~/explorer-patrol-linux/explorer-patrol
 
 ```bash
 python -m pytest -q tests
-# 56 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/校验/无 scipy 距离变换回退、
+# 61 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/校验/无 scipy 距离变换回退、
 # 标定会话（吸附/转角分类/撤销清空/保存格式与审计/锁定与重载/标签冲突）、
 # 手动建图（单帧扫图/动态障碍透明/多帧成图并保存重载/A* 可用/清空/保存校验）、
+# 真机传感器（雷达点云→2D扫描条带/安装TF/PointCloud2 解析/真实扫描建图保存/扫描红点跟踪消失）、
 # 深度感知检测/跟踪/遮挡/离开视野淡出消失、导航状态机/动态障碍绕行与停车/到达/立即停止/
 # 巡检队列顺序执行/循环巡检按轮计数与停止/真机禁用自动前往、影子 rollout 安全防护（安全放行/
 # 危险降速停车/介入段计数）、带防护的仿真端到端绕墙进左房间 + 停车、真机后端（假 SDK：位姿归零/
-# 速度限幅与看门狗/只读模式不发指令/真机单位导航）、单页 HTTP 全部接口（含建图/遥控/巡检）。
+# 速度限幅与看门狗/只读模式不发指令/真机单位导航）、单页 HTTP 全部接口（含建图/遥控/巡检/扫描）。
 ```
 
 ## 目录结构
@@ -213,7 +238,8 @@ explorer-patrol/
 │  ├─ scene.py             运行时 MuJoCo 场景拼装
 │  ├─ robot.py             四足仿真 + ONNX 策略封装
 │  ├─ perception.py        深度相机射线感知 + 红点跟踪/消失 + 视野扇形
-│  ├─ mapping.py           手动建图会话：360° 虚拟激光 + log-odds 占据栅格 + 保存 pgm/yaml
+│  ├─ mapping.py           手动建图会话：仿真虚拟激光 / 真实 2D 扫描 + log-odds 占据栅格 + 保存 pgm/yaml
+│  ├─ real_sensors.py      真机传感器：MID-360 点云→2D 扫描 + 扫描红点感知（纯 numpy）
 │  ├─ safety.py            影子 rollout 预测式安全防护（四足版 RolloutSafetyGuard）
 │  ├─ real_backend.py      真机后端：dobot_quad 本体 SDK 读位姿 + 分块 velocity_sequence
 │  ├─ navigator.py         任务状态机 + 纯追踪 + 动态绕行/停车 + 防护接入 + 真机单位/禁用前往
@@ -224,6 +250,7 @@ explorer-patrol/
 │  ├─ make_demo_map.py
 │  ├─ run_server.py        仿真模式（MuJoCo + ONNX）
 │  ├─ run_real.py          真机模式（本体 SDK，无 MuJoCo）
+│  ├─ real_sensor_bridge.py 真机雷达桥（ROS2 PointCloud2 → /api/sensor/scan，系统 python3）
 │  └─ probe/               真狗探测脚本、清单、结果模板
 └─ tests/
 ```

@@ -37,6 +37,7 @@ from patrol.gridmap import OccupancyMap  # noqa: E402
 from patrol.mapping import MappingSession  # noqa: E402
 from patrol.navigator import Navigator  # noqa: E402
 from patrol.real_backend import RealQuadruped  # noqa: E402
+from patrol.real_sensors import ScanPerception  # noqa: E402
 from patrol.server import PatrolRuntime, PatrolServer  # noqa: E402
 
 
@@ -52,9 +53,9 @@ def lan_ip() -> str:
 
 
 class RealFov:
-    """Front depth-camera FOV wedge from the robot pose (no real obstacle stream yet)."""
+    """Lidar coverage (360 deg, 6 m) drawn from the robot pose."""
 
-    def __init__(self, hfov_deg: float = 86.0, range_m: float = 4.0):
+    def __init__(self, hfov_deg: float = 360.0, range_m: float = 6.0):
         self.hfov_deg = hfov_deg
         self.range_m = range_m
 
@@ -116,10 +117,14 @@ def main() -> int:
     server = PatrolServer(runtime, host=args.host, port=args.port)
     server.start()
     fov_source = RealFov()
+    perception = ScanPerception(omap)
 
     ip = lan_ip()
     print(f"[real] 页面   http://{ip}:{server.port}/   (本机 http://127.0.0.1:{server.port}/)")
     print(f"[real] 巡航速度 {args.speed:.2f} m/s · 速度档位 {args.speed_ratio} · 自动前往: {'开启' if args.allow_goto else '关闭'}")
+    print("[real] 激光桥接（另开一个 SSH 标签页运行，system python3）：")
+    print("       source /opt/ros/humble/setup.bash && source ~/robot_controller_release/ros2_packages/setup.bash")
+    print(f"       /usr/bin/python3 <项目>/scripts/real_sensor_bridge.py --url http://127.0.0.1:{server.port}/api/sensor/scan")
     if args.read_only:
         print("[real] 只读模式：只显示位姿/状态，不会让机器人运动（去掉 --read-only 才发送速度指令）")
     else:
@@ -129,6 +134,7 @@ def main() -> int:
         threading.Timer(0.5, lambda: webbrowser.open(f"http://127.0.0.1:{server.port}/")).start()
 
     tracks: list = []
+    last_scan_seq = 0
     dt = 0.05
     last_pub = -1e9
     try:
@@ -140,6 +146,26 @@ def main() -> int:
                 nav.set_pose_from_robot(robot)
             else:
                 nav.update(robot, tracks, dt)
+            scan = runtime.latest_scan(max_age_s=0.8)
+            if scan is not None:
+                if scan["seq"] != last_scan_seq:
+                    last_scan_seq = scan["seq"]
+                    pose = robot.pose()
+                    if runtime.active_mode == "mapping":
+                        try:
+                            mapping.integrate_scan(pose[0], pose[1], pose[2], scan["ranges"],
+                                                   scan["angle_min"], scan["angle_increment"],
+                                                   min(scan["range_max"], 6.0))
+                        except Exception as exc:
+                            print("[real] mapping scan error:", exc, flush=True)
+                    try:
+                        tracks = perception.update(pose, scan["ranges"], scan["angle_min"],
+                                                   scan["angle_increment"], robot.sim_time, scan["range_max"])
+                    except Exception as exc:
+                        print("[real] perception error:", exc, flush=True)
+                        tracks = []
+            else:
+                tracks = []
             if time.perf_counter() - last_pub >= dt - 1e-3:
                 runtime.publish(robot, tracks, fov_source.fov(robot))
                 last_pub = time.perf_counter()

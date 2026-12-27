@@ -1,4 +1,5 @@
 import json
+import math
 import shutil
 import sys
 import urllib.error
@@ -207,6 +208,23 @@ def test_mission_endpoint(running_server):
     runtime.nav.update(robot, [], 0.02)
     nav = json.loads(_get(base, "/api/state")[2])["nav"]
     assert nav["status"] == "stopped" and nav["mission"] is None
+
+
+def test_sensor_scan_endpoint(running_server):
+    base, runtime, _ = running_server
+    ranges = [None] * 360
+    ranges[180] = 2.0
+    s, r = _post(base, "/api/sensor/scan", {"ranges": ranges, "angle_min": -math.pi,
+                                             "angle_increment": 2.0 * math.pi / 360,
+                                             "range_max": 6.0})
+    assert s == 200 and r["ok"] is True and r["seq"] == 1
+    scan = runtime.latest_scan()
+    assert scan is not None and scan["seq"] == 1
+    assert scan["ranges"][180] == pytest.approx(2.0)
+    assert math.isnan(scan["ranges"][0])
+    assert runtime.latest_scan(max_age_s=-1.0) is None
+    s, r = _post(base, "/api/sensor/scan", {"ranges": []})
+    assert s == 400 and r["ok"] is False
 
 
 def test_mapping_mode_teleop_and_save(running_server):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import mimetypes
 import threading
 import time
@@ -47,6 +48,8 @@ class PatrolRuntime:
         self.active_mode = "nav"
         self._teleop_cmd = None
         self._teleop_until = 0.0
+        self._scan = None
+        self._scan_seq = 0
         self.lock = threading.RLock()
         self.latest: dict = {"sim_time": 0.0, "pose": {"x": 0.0, "y": 0.0, "yaw": 0.0},
                              "velocity": {"vx": 0.0, "vy": 0.0},
@@ -86,6 +89,36 @@ class PatrolRuntime:
             if self._teleop_cmd is None or now > self._teleop_until:
                 return None
             return self._teleop_cmd
+
+    # ---------- real 2D scan fed by scripts/real_sensor_bridge.py ----------
+    def update_scan(self, ranges, angle_min: float = -math.pi, angle_increment=None,
+                    range_max: float = 6.0, source: str = "lidar") -> int:
+        arr = []
+        for v in ranges:
+            if v is None:
+                arr.append(math.nan)
+            else:
+                try:
+                    arr.append(float(v))
+                except (TypeError, ValueError):
+                    arr.append(math.nan)
+        if not arr:
+            raise ValueError("ranges 为空")
+        inc = float(angle_increment) if angle_increment is not None else 2.0 * math.pi / len(arr)
+        with self.lock:
+            self._scan_seq += 1
+            self._scan = {"seq": self._scan_seq, "ranges": arr, "angle_min": float(angle_min),
+                          "angle_increment": inc, "range_max": float(range_max),
+                          "stamp": time.monotonic(), "source": str(source)}
+            return self._scan_seq
+
+    def latest_scan(self, max_age_s: float = 0.8):
+        now = time.monotonic()
+        with self.lock:
+            s = self._scan
+            if s is None or now - s["stamp"] > max_age_s:
+                return None
+            return dict(s)
 
     # ---------- called by the simulation loop ----------
     def publish(self, robot, tracks: list, fov: dict) -> None:
@@ -271,6 +304,21 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": "teleop 参数无效"}, 400)
             rt.set_teleop(vx, vy, wz)
             return self._send_json({"ok": True, "teleop_active": rt.teleop_command() is not None})
+        if path == "/api/sensor/scan":
+            ranges = body.get("ranges")
+            if not isinstance(ranges, list) or not ranges:
+                return self._send_json({"ok": False, "error": "缺少 ranges"}, 400)
+            try:
+                seq = rt.update_scan(
+                    ranges,
+                    float(body.get("angle_min", -math.pi)),
+                    body.get("angle_increment"),
+                    float(body.get("range_max", 6.0)),
+                    str(body.get("source", "lidar")),
+                )
+            except (TypeError, ValueError) as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 400)
+            return self._send_json({"ok": True, "seq": seq})
         if path == "/api/mapping/save":
             payload, code = rt.mapping.save(str(body.get("name", "mapped_map")))
             return self._send_json(payload, code)
