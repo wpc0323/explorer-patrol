@@ -83,7 +83,7 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 ### 地图与导航（`patrol/gridmap.py` / `patrol/waypoints.py` / `patrol/navigator.py`）
 
 - 地图采用 ROS `map_server` 的 `PGM + YAML` 约定（`maps/demo_map.pgm|yaml`，0.05 m/格，160×160，8 m×8 m），可直接替换成真狗建图产出的栅格图。
-- 机器人半径 0.30 m + 额外余量 0.03 m 做障碍膨胀（膨胀禁区 0.33 m）；`A*` 8 邻域且禁止切角，视线压缩；航点校验包含「点必须安全 + 相邻段 A* 可达 + 首尾闭环」。
+- 机器人半径 0.15 m + 额外余量 0.02 m 做障碍膨胀（膨胀禁区 0.17 m）；`A*` 8 邻域且禁止切角，视线压缩；航点校验包含「点必须安全 + 相邻段 A* 可达 + 首尾闭环」。
 - 导航：纯追踪（0.45 m 前视）；航向误差大时原地转向，否则边走边修正；距目标 0.7 m 内减速；距目标 0.22 m 判定到达；偏出安全区自动重规划（最多 4 次）；超时 150 s 失败。
 - 动态障碍处理（`Navigator.update`）：
   - 最近障碍 `< 0.78 m`（硬停距离）→ 立即停车等待并记任务日志；障碍离开后继续；
@@ -95,7 +95,7 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 
 ### 预测式安全防护（`patrol/safety.py`，源自旧仓库 `RolloutSafetyGuard`）
 
-- `QuadrupedSafetyGuard(robot, omap, horizon_steps=10, min_clearance=0.26, min_height=0.20)`：
+- `QuadrupedSafetyGuard(robot, omap, horizon_steps=10, min_clearance=0.13, min_height=0.20)`：
   - 每个控制周期把真实 `MjData` 用 `mj_copyData` 复制到影子数据，保存真实策略的 `action / target_mj / counter`；
   - 影子中按与真实机器人完全一致的循环推进：`decimation=4` 个 5 ms 物理步（PD 力矩）+ 一次 ONNX 策略推理，共 `horizon_steps` 个控制步（0.2 s）；
   - 任一物理子步出现以下情况判为不安全：与 `arena_*` / `dyn_*` 几何接触、机身 `z < 0.20 m`、位置净距 `< 0.26 m`；
@@ -116,7 +116,7 @@ python scripts/run_server.py --host 127.0.0.1            # 仅本机访问
 
 把旧仓库 `scripts/annotate_waypoints.py` 的 `AnnotationState` 完整移植到新项目，并在服务端作为唯一草稿状态：
 
-- 4 态显示图层：空闲 / 占用 / 未知 / 安全膨胀禁区（半径 0.30 m + 余量 0.03 m，由 `/api/map` 下发原始栅格字节，前端按旧配色渲染并叠加 1 m 网格与刻度）。
+- 4 态显示图层：空闲 / 占用 / 未知 / 安全膨胀禁区（半径 0.15 m + 余量 0.02 m，由 `/api/map` 下发原始栅格字节，前端按旧配色渲染并叠加 1 m 网格与刻度）。
 - 吸附规则：点在安全格 → 吸附到本格中心；点在占用/未知/膨胀区 → 仅在 `snap_radius`（0.12 m）内找最近安全格（同距取净距更大者），否则拒绝并提示。
 - 每次添加都校验「上一点 → 新点」与「新点 → 起点（loop 闭环）」的 A*；不通过则回滚并返回原文提示。
 - 点类型：第 1 点 `start`；其余按相邻段夹角（loop 时末点也看向起点）与 `turn_threshold_deg=30°` 判 `turn / pass`，并记录 `turn_deg` 与 `clearance_m`。
