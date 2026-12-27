@@ -128,6 +128,9 @@ class RealQuadruped:
                     time.sleep(0.08)
             except Exception as exc:
                 self.last_error = f"velocity_sequence: {exc}"
+                if time.monotonic() - getattr(self, "_last_err_print", 0.0) > 2.0:
+                    self._last_err_print = time.monotonic()
+                    print(f"[real] motion error: {exc}", flush=True)
                 time.sleep(0.2)
             if active and time.monotonic() - t0 < 0.05:
                 time.sleep(0.05)
