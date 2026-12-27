@@ -80,29 +80,35 @@ def main() -> int:
     class Bridge(Node):
         def __init__(self):
             super().__init__("explorer_scan_bridge")
+            # subscribe with BOTH best-effort (sensor data) and reliable QoS so we
+            # receive the point cloud regardless of the publisher's QoS profile
             self.sub = self.create_subscription(PointCloud2, args.topic, self.cb, qos_profile_sensor_data)
+            self.sub_reliable = self.create_subscription(PointCloud2, args.topic, self.cb, 10)
+            self.create_timer(2.0, self._log_tick)
             self.last_post = 0.0
-            self.last_log = 0.0
             self.frames = 0
             self.posts = 0
             self.errors = 0
+            self.last_n = 0
+            self.last_valid = 0
             self.get_logger().info(f"subscribed {args.topic}; target {args.url} dry_run={args.dry_run}")
+
+        def _log_tick(self):
+            self.get_logger().info(
+                f"frames={self.frames} posted={self.posts} errors={self.errors} "
+                f"last_xyz={self.last_n} valid_bins={self.last_valid}/{args.n_bins}")
 
         def cb(self, msg):
             now = time.monotonic()
             self.frames += 1
-            if now - self.last_log >= 2.0:
-                self.last_log = now
-                self.get_logger().info(
-                    f"frames={self.frames} posted={self.posts} errors={self.errors} "
-                    f"last_xyz={(self.last_n if hasattr(self, 'last_n') else 0)} "
-                    f"valid_bins={(self.last_valid if hasattr(self, 'last_valid') else 0)}/{args.n_bins}")
             if now - self.last_post < args.min_interval:
                 return
             self.last_post = now
             try:
                 xyz = pointcloud2_to_xyz(msg)
                 self.last_n = int(xyz.shape[0])
+                if self.frames <= 2:
+                    self.get_logger().info(f"first pointcloud: xyz={self.last_n} point_step={int(msg.point_step)}")
                 scan = lidar_points_to_scan(
                     xyz, mount=mount, n_bins=args.n_bins, range_max=args.range_max,
                     min_height=args.min_height, max_height=args.max_height,
@@ -138,11 +144,18 @@ def main() -> int:
     node = Bridge()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Exception):
         pass
     finally:
-        node.destroy_node()
-        rclpy.shutdown()
+        try:
+            node.destroy_node()
+        except Exception:
+            pass
+        try:
+            if rclpy.ok():
+                rclpy.shutdown()
+        except Exception:
+            pass
     return 0
 
 

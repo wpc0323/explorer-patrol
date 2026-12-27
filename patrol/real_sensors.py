@@ -13,11 +13,12 @@ Only pure numpy is needed here so the real-robot venv works without scipy/mujoco
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .gridmap import OccupancyMap
+if TYPE_CHECKING:  # avoid importing scipy/yaml in the lightweight ROS2 bridge process
+    from .gridmap import OccupancyMap
 
 # Static TF base_link -> laser_link (from robot systemd static_transform_publisher)
 LASER_TF = {
@@ -97,7 +98,7 @@ class ScanPerception:
     as "non-map objects" (red dots); tracks unseen for ``memory_s`` disappear.
     """
 
-    def __init__(self, omap: OccupancyMap, memory_s: float = 0.8,
+    def __init__(self, omap: "OccupancyMap", memory_s: float = 0.8,
                  map_tol_m: float = 0.22, cluster_gap_m: float = 0.45,
                  match_dist_m: float = 0.7, max_range_m: float = 6.0,
                  min_range_m: float = 0.25, min_cluster_points: int = 1):
