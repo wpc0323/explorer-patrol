@@ -40,8 +40,12 @@ class QuadrupedSafetyGuard:
         self.scratch = mujoco.MjData(self.model)
         self.events = 0
         self._intervening = False
+        # ramp / stair geoms are support surfaces (feet touch them while climbing),
+        # not obstacles to stop against
+        support_prefixes = ("arena_ramp", "arena_stair")
         self._blocked_geoms = {gid for gid in range(self.model.ngeom)
-                               if self.model.geom(gid).name.startswith((STATIC_PREFIX, DYNAMIC_PREFIX))}
+                               if self.model.geom(gid).name.startswith((STATIC_PREFIX, DYNAMIC_PREFIX))
+                               and not self.model.geom(gid).name.startswith(support_prefixes)}
 
     # ------------------------------------------------------------ helpers
     def _normalize(self, vx: float, vy: float, wz: float) -> Tuple[float, float, float]:

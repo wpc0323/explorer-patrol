@@ -35,7 +35,8 @@
 | 真机激光雷达 ROS2 桥 | ✅ 已在真机验证 | 自定义消息 `custom_msg/msg/LivoxPointcloud` → 360 格 2D 扫描 → HTTP 注入 |
 | 3D 点云 / 高度图 / z·yaw 标定（仿真先行） | ✅ 仿真完成 | 网页「3D 点云」视图（Three.js 离线）、`/api/map3d`、建图时累积 3D 点云并存 `maps/<name>.3d.npz`、标定表格 z/yaw 可编辑 + 「采当前位姿」；真机 3D 点云桥尚未接入 |
 | 导航平滑（仿真 + 真机后端） | ✅ 已实现 | 路径 Chaikin 圆角 + 连续曲率转向（大角度才原地转）；真机后端块内多段平滑速度序列 |
-| 自动测试 | ✅ 76 passed | 无需真机；真机后端用假 SDK 注入测试 |
+| 3D 地形场景（坡道/台阶/拱门）+ 2.5D 地形感知规划（仿真） | ✅ 仿真完成 | `python scripts/run_server.py --scene terrain`；`Map3D` 高度/坡度/台阶/净高分类 + 坡度/台阶/净高约束 A* + 3D 路径 `path3d`（z）+ 坡道减速；仿真真狗沿规划穿过拱门已实测 |
+| 自动测试 | ✅ 80 passed | 无需真机；真机后端用假 SDK 注入测试 |
 | RealSense 深度相机接入真机红点 | ⏳ 未做 | ROS2 话题 `/camera/camera2/image_depth` 存在，暂未使用 |
 | 真机位姿纠偏 / 回环 / SLAM | ⏳ 未做 | 目前完全用 SDK `pos_body/ori_body`，长时间行走会漂移 |
 
@@ -94,7 +95,7 @@ python scripts/run_server.py --map maps/xxx.yaml --waypoints maps/real_waypoints
 
 ```powershell
 python -m pytest -q tests
-# 期望：76 passed
+# 期望：80 passed
 ```
 
 - `tests/conftest.py` 是 `session` 级共享同一个仿真 `robot`，节省内存；**不要**并发开多个 MuJoCo 仿真或同时跑多份 pytest。
@@ -276,8 +277,9 @@ explorer-patrol/
 │  ├─ run_real.py               # 真机入口（本体 SDK + 雷达扫描，无 MuJoCo）
 │  ├─ real_sensor_bridge.py     # ROS2 雷达桥（系统 python3；--dry-run）
 │  ├─ make_demo_map.py          # 生成 maps/demo_map.*
+│  ├─ make_terrain_map.py       # 生成 3D 地形演示地图 maps/demo_terrain.*（坡道/台阶/拱门）
 │  └─ probe/                    # 早期真机探测脚本与记录（历史资料，可不改）
-└─ tests/                       # 76 个 pytest（仿真/假 SDK/离线数据）
+└─ tests/                       # 80 个 pytest（仿真/假 SDK/离线数据/3D 地形）
 ```
 
 ### 建议阅读顺序（半天上手）
@@ -446,7 +448,7 @@ explorer-patrol/
 ## 8. 测试与验证现状
 
 ```bash
-python -m pytest -q tests        # 76 passed
+python -m pytest -q tests        # 80 passed
 ```
 
 测试分布（改哪块先跑对应文件）：

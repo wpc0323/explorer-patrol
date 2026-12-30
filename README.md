@@ -23,6 +23,7 @@ DOBOT Explorer 四足机器人的**动态建图、标点导航与循环巡检**�
 | 功能 | 状态 | 说明 |
 |---|---|---|
 | **3D 点云 / 高度图 / z·yaw 标定**（仿真先行） | ✅ 仿真完成（真机点云桥后续接入） | 网页顶栏可切「2D 地图 / 3D 点云」：3D 视图用 Three.js 显示按高度着色的点云、2.5D 高度网格（平地/坡面/凸起分类）、路径、航点（含 yaw 指向与标签）、机械狗与红点，支持鼠标旋转/平移/缩放；建图模式实时累积 3D 点云并随地图保存为 `maps/<name>.3d.npz`（热切换一起加载）；标定表格新增 **z [m] / yaw [°]** 可编辑列，新增「采当前位姿」按钮；`/api/map3d` 提供点云/高度图/坡度/分类数据 |
+| **3D 地形场景 + 2.5D 地形感知导航**（仿真） | ✅ 仿真完成 | `python scripts/run_server.py --scene terrain` 进入「拱门 + 10° 坡道（14 级 2.5 cm 微台阶）+ 5 级 0.11 m 台阶（总高 0.55 m）+ 高障碍块」场景；`maps/demo_terrain.yaml/.pgm/.3d.npz` 由 `scripts/make_terrain_map.py` 生成。`Map3D` 计算高度/坡度/台阶高/上方净高（拱门净高约 0.95 m → 可通行；矮横梁/墙面被遮挡），分类 平地/坡面/障碍/台阶；`Navigator` 在该 2.5D 可通行栅格上规划（默认约束：坡度 ≤ 30°、台阶 ≤ 0.16 m、净高 ≥ 0.55 m），并在 `path3d` 中携带每个路径点的 z；控制器按坡度自动减速；建图模式在 terrain 场景用 3D 扫描结果反推 2D 可通行栅格。实测仿真真狗可沿该规划路线穿过拱门到达东侧（约 10 s 到达，误差 0.21 m），到坡道顶/台阶顶会生成 z 上升到 0.30 / 0.55 m 的 3D 路径 |
 | **导航平滑**（连续曲率控制） | ✅ 仿真 + 真机后端已实现 | A* 路径经 Chaikin 圆角平滑并按 8 cm 重采样（每步校验不进入障碍）；中等航向误差改为连续比例转向 + 速度平滑衰减，只有大角度（>0.95 rad）才原地转向；接近目标减速不再触发真机 `min_linear` 抬速；真机后端把 0.8 s 单段速度块改为块内多段平滑过渡序列（减少拐弯/直行顿挫） |
 | **S1** 单页网页：控制 + 标定在同一页，局域网访问，实时显示狗位姿 | ✅ 仿真 + 真机 | 一个页面 `/`：顶栏切换「导航模式 / 标定模式 / 建图模式」；服务默认监听 `0.0.0.0:8765`，同一局域网的电脑用浏览器即可访问（真机走有线 `192.168.1.20` 或 WiFi）；`/annotate` 自动跳回主页 |
 | **S2** 地图任意选点 →「前往」+ 循环巡检队列 | ✅ 仿真完成 | 导航模式下点击地图任意安全位置或标定点 → A* 规划 → 四足闭环行走 → 到点停稳（误差约 0.22 m），支持「立即停止」、动态障碍绕行/停车等待、预测式安全防护；右侧「循环巡检队列」可勾选/按顺序加入多个标定点（允许重复），勾上「循环执行」后到末尾自动回到第一个继续，直到「立即停止」，并显示当前第几个 / 已完成段数 / 第几轮（按旧仓库多目标队列循环模式实现） |
@@ -50,6 +51,10 @@ python scripts/make_demo_map.py
 python scripts/run_server.py
 #    启动后终端会打印本机 / 局域网地址，例如：
 #    http://192.168.x.x:8765/   （控制 + 标定同一个页面）
+
+# 3D 地形场景（拱门 / 坡道 / 台阶，2.5D 地形感知规划）
+python scripts/run_server.py --scene terrain
+#    地图由 scripts/make_terrain_map.py 生成：maps/demo_terrain.yaml/.pgm/.3d.npz（已随仓库提交）
 
 # 可选参数
 python scripts/run_server.py --port 8765 --viewer        # 同时打开 MuJoCo 窗口
@@ -233,7 +238,7 @@ cd ~/explorer-patrol-linux/explorer-patrol
 
 ```bash
 python -m pytest -q tests
-# 76 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/路径圆角平滑/校验/无 scipy 距离变换回退、
+# 80 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/路径圆角平滑/校验/无 scipy 距离变换回退、
 # 标定会话（吸附/转角分类/撤销清空/保存格式与审计/锁定与重载/标签冲突）、
 # 手动建图（单帧扫图/动态障碍透明/多帧成图并保存重载/A* 可用/清空/保存校验）、
 # 真机传感器（雷达点云→2D扫描条带/安装TF/PointCloud2 解析/真实扫描建图保存/扫描红点跟踪消失）、
@@ -270,18 +275,20 @@ explorer-patrol/
 │  └─ server.py            HTTP 服务、PatrolRuntime、地图热切换 reload_map
 ├─ web/                    control.html（三模式单页 + 2D/3D 视图切换）/ common.js / view3d.js / style.css
 │  └─ vendor/              three.min.js、OrbitControls.js（离线 3D 视图依赖）
-├─ maps/                   demo_map.pgm|yaml、waypoints.yaml（真机保存的地图也写这里）
+├─ maps/                   demo_map.pgm|yaml、demo_terrain.pgm|yaml|3d.npz、waypoints.yaml（真机保存的地图也写这里）
 ├─ scripts/
 │  ├─ make_demo_map.py
-│  ├─ run_server.py        仿真模式（MuJoCo + ONNX）
+│  ├─ make_terrain_map.py  生成 3D 地形演示地图（坡道/台阶/拱门）
+│  ├─ run_server.py        仿真模式（MuJoCo + ONNX，--scene flat|terrain）
 │  ├─ run_real.py          真机模式（本体 SDK + 雷达扫描，无 MuJoCo）
 │  ├─ real_sensor_bridge.py 真机雷达桥（ROS2 Livox 点云 → /api/sensor/scan，系统 python3）
 │  └─ probe/               早期真狗探测脚本、清单、结果模板
-└─ tests/                  76 个自动测试（仿真 / 假 SDK / 离线点云）
+└─ tests/                  80 个自动测试（仿真 / 假 SDK / 离线点云 / 3D 地形）
 ```
 
 ## 已知限制与下一步
 
+- 3D 地形能力目前为仿真验证：真机尚未接入 3D 点云桥（`/api/sensor/cloud`）与 SDK 的 z/roll/pitch 标定，真机坡度/台阶阈值需按实机能力（Explorer 标称坡度 30~35°、越障约 16 cm）现场校核；仿真里穿越拱门已验证，实际爬坡/上台阶需实机验证。
 - 真机定位目前只来自本体 SDK 里程计（`pos_body/ori_body`），没有扫描匹配 / 回环检测，长时间行走会漂移；建图范围固定 8 m×8 m（160×160 @0.05 m），不支持在已有地图上增量延伸。
 - 真机红点只依赖 MID-360 二维扫描与地图差分，缺少高度与语义信息；RealSense 435i 深度相机（`/camera/camera2/image_depth`）尚未接入；低矮、透明、严重遮挡物体的检出能力有限。
 - 真机未启用影子 rollout 防护（`guard=None`），安全依靠只读默认、`goto` 默认关闭、速度限幅、0.6 s 看门狗、0.8 s 分块与物理遥控器急停；`velocity_sequence` 为阻塞调用，紧急停止需用物理遥控器。

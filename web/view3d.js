@@ -233,6 +233,7 @@
           1: [0.65, 0.74, 0.85],
           2: [0.96, 0.62, 0.18],
           3: [0.90, 0.27, 0.27],
+          4: [0.66, 0.45, 0.96],
         };
         const pushV = (r, c) => {
           const wx = payload.origin[0] + (c + 0.5) * res;
@@ -317,10 +318,11 @@
       this._clearGroup(this.pathGroup);
       const nav = state.nav || {};
       const path = nav.path || [];
+      const path3 = nav.path3d && nav.path3d.length === path.length ? nav.path3d : null;
       if (path.length >= 2) {
-        const pts = path.map((pt) => {
-          const gz = this.groundZ(pt[0], pt[1]) + 0.045;
-          return this._toV(pt[0], pt[1], gz);
+        const pts = path.map((pt, i) => {
+          const z = path3 ? path3[i][2] : this.groundZ(pt[0], pt[1]);
+          return this._toV(pt[0], pt[1], z + 0.045);
         });
         const geo = new THREE.BufferGeometry().setFromPoints(pts);
         const mat = new THREE.LineBasicMaterial({ color: 0x60a5fa });

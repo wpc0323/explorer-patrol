@@ -168,6 +168,26 @@ class MappingSession:
             self.scans3d += 1
         return n
 
+    def sync_terrain_occupancy(self, max_slope_deg: float = 30.0, max_step_m: float = 0.16,
+                               min_ceiling_m: float = 0.55) -> Dict:
+        """Rebuild the 2D occupancy grid from the 3D terrain classification.
+
+        Used in the 3D terrain scene instead of the horizontal 2D laser scan:
+        flat floor / gentle ramp / stairs become free, walls / tall blocks / low
+        overhangs become occupied, unobserved cells stay unknown.
+        """
+        ha = self.map3d.height_arrays(max_slope_deg=max_slope_deg, max_step_m=max_step_m,
+                                      min_ceiling_m=min_ceiling_m)
+        known = ha["known"]
+        blocked = ha["class"] == 3
+        with self.lock:
+            self.seen = known.copy()
+            self.log_odds = np.where(blocked, 2.0, -2.0).astype(np.float32)
+            self.log_odds[~known] = 0.0
+            self.scans = max(self.scans, self.scans3d)
+        return {"known": int(known.sum()), "blocked": int(blocked.sum()),
+                "free": int((known & ~blocked).sum())}
+
     def _update_vec(self, xs: np.ndarray, ys: np.ndarray, delta: float) -> None:
         """Vectorised log-odds update for many sample points (free: delta<0, hit: delta>0)."""
         if xs.size == 0:

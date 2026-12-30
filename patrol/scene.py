@@ -20,11 +20,22 @@ def arena_fragment(boxes: Sequence[Box] = STATIC_BOXES,
     palette = ["0.55 0.58 0.65 1", "0.50 0.54 0.62 1", "0.62 0.60 0.55 1"]
     for i, b in enumerate(boxes):
         color = palette[i % len(palette)]
-        z = b.height / 2.0
+        if b.name.startswith("ramp"):
+            color = "0.62 0.47 0.30 1"
+        elif b.name.startswith("stair"):
+            color = "0.74 0.64 0.46 1"
+        elif b.name.startswith("arch"):
+            color = "0.45 0.48 0.56 1"
+        elif b.name.startswith("block"):
+            color = "0.58 0.42 0.42 1"
+        z = b.z0 + b.height / 2.0
+        rot = ""
+        if any(abs(v) > 1e-6 for v in b.euler):
+            rot = f' euler="{b.euler[0]:.4f} {b.euler[1]:.4f} {b.euler[2]:.4f}"'
         extra.append(
             f'<geom name="{STATIC_PREFIX}{escape(b.name)}" type="box" '
-            f'pos="{b.cx:.4f} {b.cy:.4f} {z:.4f}" size="{b.sx / 2:.4f} {b.sy / 2:.4f} {z:.4f}" '
-            f'rgba="{color}"/>'
+            f'pos="{b.cx:.4f} {b.cy:.4f} {z:.4f}" size="{b.sx / 2:.4f} {b.sy / 2:.4f} {b.height / 2:.4f}" '
+            f'{rot} rgba="{color}"/>'
         )
     for ob in dynamic:
         x0, y0 = ob.position_at(0.0)

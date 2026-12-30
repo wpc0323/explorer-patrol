@@ -35,8 +35,11 @@ def yaw_from_quat_wxyz(q) -> float:
 
 
 class QuadrupedSim:
-    def __init__(self, scene_xml: Optional[str] = None, realtime: bool = False):
+    def __init__(self, scene_xml: Optional[str] = None, realtime: bool = False,
+                 dynamic_obstacles=None):
         self.cfg = yaml.safe_load(DOBOT_YAML.read_text(encoding="utf-8"))
+        self.dynamic_obstacle_list = list(DYNAMIC_OBSTACLES if dynamic_obstacles is None
+                                          else dynamic_obstacles)
         self.scene_xml = scene_xml or str(build_scene_xml())
         self.m = mujoco.MjModel.from_xml_path(self.scene_xml)
         self.d = mujoco.MjData(self.m)
@@ -190,7 +193,7 @@ class QuadrupedSim:
 
     def dynamic_obstacles(self) -> list[dict]:
         out = []
-        for ob in DYNAMIC_OBSTACLES:
+        for ob in self.dynamic_obstacle_list:
             x, y = ob.position_at(self.sim_time)
             vx, vy = ob.velocity_at(self.sim_time)
             out.append({"name": ob.name, "x": x, "y": y, "vx": vx, "vy": vy, "radius": ob.radius})
@@ -220,7 +223,7 @@ class QuadrupedSim:
 
     def update_dynamic_obstacles(self) -> None:
         """Move mocap obstacle bodies to their scripted positions at the current sim time."""
-        for i, ob in enumerate(DYNAMIC_OBSTACLES):
+        for i, ob in enumerate(self.dynamic_obstacle_list):
             x, y = ob.position_at(self.sim_time)
             body_id = self.m.body(f"{DYNAMIC_PREFIX}{ob.name}").id
             adr = self.m.body_mocapid[body_id]

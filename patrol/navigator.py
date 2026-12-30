@@ -78,7 +78,9 @@ class Navigator:
                  guard=None, detour_circle_r: float = 0.78, path_block_dist: float = 0.72,
                  detour_replan_interval: float = 0.7, goto_enabled: bool = True,
                  real_units: bool = False, turn_cmd: Optional[float] = None,
-                 steer_cmd: Optional[float] = None):
+                 steer_cmd: Optional[float] = None, map3d=None,
+                 max_slope_deg: float = 30.0, max_step_m: float = 0.16,
+                 min_ceiling_m: float = 0.55):
         self.omap = omap
         self.radius = radius
         self.extra = extra
@@ -95,6 +97,14 @@ class Navigator:
         # optional predictive rollout safety guard (patrol.safety.QuadrupedSafetyGuard)
         self.guard = guard
         self.goto_enabled = bool(goto_enabled)
+        # optional 2.5D terrain map: when present, planning uses slope / step / free-height
+        # constraints from the height map and the controller slows down on slopes.
+        self.map3d = map3d
+        self.max_slope_deg = float(max_slope_deg)
+        self.max_step_m = float(max_step_m)
+        self.min_ceiling_m = float(min_ceiling_m)
+        self._terrain_cache = None
+        self._terrain_key = None
         # real_units=True: commands are physical m/s & rad/s (real-robot backend);
         # False: commands are calibrated for the MuJoCo ONNX policy.
         self.real_units = bool(real_units)
@@ -210,10 +220,15 @@ class Navigator:
             self._pending = {"type": "stop"}
             return self.revision
 
-    def rebind_map(self, omap: OccupancyMap, goto_enabled: Optional[bool] = None) -> None:
+    def rebind_map(self, omap: OccupancyMap, goto_enabled: Optional[bool] = None,
+                   map3d=None) -> None:
         """Hot-swap the occupancy map (e.g. right after saving a freshly built map)."""
         with self._lock:
             self.omap = omap
+            if map3d is not None:
+                self.map3d = map3d
+            self._terrain_cache = None
+            self._terrain_key = None
             if goto_enabled is not None:
                 self.goto_enabled = bool(goto_enabled)
             self._pending = None
@@ -240,12 +255,22 @@ class Navigator:
 
     def snapshot(self) -> dict:
         with self._lock:
+            path3d = []
+            for p in self.path:
+                z = 0.0
+                if self.map3d is not None:
+                    try:
+                        z = float(self.map3d.ground_z_at(p[0], p[1]))
+                    except Exception:
+                        z = 0.0
+                path3d.append([round(p[0], 3), round(p[1], 3), round(z, 3)])
             return {
                 "status": self.status,
                 "message": self.message,
                 "revision": self.revision,
                 "target": self.target.to_dict() if self.target else None,
                 "path": [[round(p[0], 3), round(p[1], 3)] for p in self.path],
+                "path3d": path3d,
                 "path_index": self.path_index,
                 "last_result": self.last_result,
                 "guard_events": self._guard_events(),
@@ -254,6 +279,10 @@ class Navigator:
                 "history": list(self.history[-8:]),
                 "pose": {"x": round(self.pose[0], 3), "y": round(self.pose[1], 3),
                          "yaw": round(self.pose[2], 4)},
+                "terrain": {"has_map3d": self.map3d is not None,
+                            "max_slope_deg": self.max_slope_deg,
+                            "max_step_m": self.max_step_m,
+                            "min_ceiling_m": self.min_ceiling_m},
             }
 
     def _mission_snapshot(self) -> Optional[dict]:
@@ -277,13 +306,42 @@ class Navigator:
             self.pose = robot.pose()
 
     # ------------------------------------------------------------ planning
+    def _terrain_map(self):
+        """Terrain-aware occupancy grid derived from the 3D height map (cached)."""
+        m3 = self.map3d
+        if m3 is None:
+            return None
+        try:
+            key = (id(m3), int(m3.z_count.sum()), int(len(m3._vox)))
+            if self._terrain_cache is None or self._terrain_key != key:
+                self._terrain_cache = m3.to_occupancy(self.max_slope_deg, self.max_step_m,
+                                                      self.min_ceiling_m)
+                self._terrain_key = key
+            tm = self._terrain_cache
+            free_n = int(((~tm.occ) & (~tm.unknown)).sum())
+            if free_n < 40:
+                return None
+            return tm
+        except Exception:
+            return None
+
+    def _planner_map(self):
+        tm = self._terrain_map()
+        return tm if tm is not None else self.omap
+
     def plan(self, start: Tuple[float, float], goal: Tuple[float, float],
              avoid=()) -> Optional[List[Tuple[float, float]]]:
-        path = self.omap.astar(start, goal, radius=self.radius, extra=self.extra, avoid=avoid)
+        pm = self._planner_map()
+        path = pm.astar(start, goal, radius=self.radius, extra=self.extra, avoid=avoid)
         if path is None and self.extra > 0:
-            path = self.omap.astar(start, goal, radius=self.radius, extra=0.0, avoid=avoid)
+            path = pm.astar(start, goal, radius=self.radius, extra=0.0, avoid=avoid)
+        if path is None and pm is not self.omap:
+            path = self.omap.astar(start, goal, radius=self.radius, extra=self.extra, avoid=avoid)
+            if path is None and self.extra > 0:
+                path = self.omap.astar(start, goal, radius=self.radius, extra=0.0, avoid=avoid)
+            pm = self.omap
         if path is not None and not avoid:
-            path = self.omap.smooth_path(path, radius=self.radius, extra=self.extra)
+            path = pm.smooth_path(path, radius=self.radius, extra=self.extra)
         return path
 
     def _obstacles_near_path(self, obstacles: List[dict], pose, path) -> bool:
@@ -335,9 +393,14 @@ class Navigator:
     def _start_leg(self, robot, target: Target, new_mission: bool) -> bool:
         """Snap + plan a leg to target and make it the active target."""
         pose = robot.pose()
-        snapped = self.omap.snap_to_free(target.x, target.y, radius=self.radius, extra=self.extra, max_dist_m=0.35)
+        pm = self._planner_map()
+        snapped = pm.snap_to_free(target.x, target.y, radius=self.radius, extra=self.extra, max_dist_m=0.35)
         if snapped is None:
-            snapped = self.omap.snap_to_free(target.x, target.y, radius=self.radius, extra=0.0, max_dist_m=0.35)
+            snapped = pm.snap_to_free(target.x, target.y, radius=self.radius, extra=0.0, max_dist_m=0.35)
+        if snapped is None and pm is not self.omap:
+            snapped = self.omap.snap_to_free(target.x, target.y, radius=self.radius, extra=self.extra, max_dist_m=0.35)
+            if snapped is None:
+                snapped = self.omap.snap_to_free(target.x, target.y, radius=self.radius, extra=0.0, max_dist_m=0.35)
         if snapped is None:
             self._fail(target, "目标点不可通行（离障碍物太近）")
             return False
@@ -615,7 +678,22 @@ class Navigator:
                 else:
                     v = max(0.22, self.speed * 0.7)
             att = 0.35 + 0.65 * max(0.0, math.cos(err))
-            vx = (v if self.real_units else speed_to_cmd(v)) * att
+            terrain_slow = 1.0
+            if self.map3d is not None:
+                try:
+                    z0 = float(self.map3d.ground_z_at(pose[0], pose[1]))
+                    z1 = float(self.map3d.ground_z_at(lx, ly))
+                    seg = math.hypot(lx - pose[0], ly - pose[1])
+                    if seg > 0.05:
+                        slope_deg = abs(math.degrees(math.atan2(z1 - z0, seg)))
+                        if slope_deg > 8.0:
+                            terrain_slow = max(0.5, 1.0 - (slope_deg - 8.0) / 50.0)
+                except Exception:
+                    terrain_slow = 1.0
+            v_eff = v * terrain_slow
+            if self.real_units and v >= 0.30:
+                v_eff = max(0.30, v_eff)
+            vx = (v_eff if self.real_units else speed_to_cmd(v_eff)) * att
             steer_limit = max(self.steer_cmd, self.turn_cmd * 0.75)
             wz = max(-steer_limit, min(steer_limit, 1.8 * err))
             if abs(err) < 0.02:

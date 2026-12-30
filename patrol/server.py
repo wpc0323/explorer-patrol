@@ -195,27 +195,27 @@ class PatrolRuntime:
         the map now describes the real area we just mapped.
         """
         omap = OccupancyMap.load(yaml_path)
+        # load the saved 3D cloud/height map (if any) together with the 2D map
+        p3 = Path(str(yaml_path)).with_suffix(".3d.npz")
+        new_map3d = None
+        if p3.is_file():
+            try:
+                new_map3d = Map3D.load(p3)
+            except Exception:
+                new_map3d = None
+        if new_map3d is None:
+            new_map3d = Map3D(origin=omap.origin, size_m=omap.width * omap.resolution,
+                              resolution=omap.resolution)
         with self.lock:
             self.omap = omap
             self.session.omap = omap
             self.session.reset_for_map()
-            self.nav.rebind_map(omap, goto_enabled=bool(allow_goto))
+            self.map3d = new_map3d
+            self.nav.rebind_map(omap, goto_enabled=bool(allow_goto), map3d=new_map3d)
             self.map_version += 1
             self.map_name = Path(str(yaml_path)).stem
             self.sync_store()
             self._map_payload = self._build_map_payload()
-            # load the saved 3D cloud/height map (if any) together with the 2D map
-            p3 = Path(str(yaml_path)).with_suffix(".3d.npz")
-            if p3.is_file():
-                try:
-                    self.map3d = Map3D.load(p3)
-                except Exception:
-                    self.map3d = Map3D(origin=omap.origin,
-                                       size_m=omap.width * omap.resolution,
-                                       resolution=omap.resolution)
-            else:
-                self.map3d = Map3D(origin=omap.origin, size_m=omap.width * omap.resolution,
-                                   resolution=omap.resolution)
         return omap
 
     def sync_store(self) -> None:

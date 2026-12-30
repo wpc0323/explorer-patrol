@@ -19,10 +19,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from patrol.annotation import AnnotationSession  # noqa: E402
-from patrol.config import DEFAULT_MAP_YAML, DEFAULT_WAYPOINTS_YAML  # noqa: E402
+from patrol.arena import MAP_ORIGIN, MAP_RESOLUTION, MAP_SIZE, scene_layout  # noqa: E402
+from patrol.config import DEFAULT_MAP_YAML, DEFAULT_WAYPOINTS_YAML, MAPS_DIR  # noqa: E402
 from patrol.gridmap import OccupancyMap  # noqa: E402
 from patrol.map3d import Map3D, bake_scene_points  # noqa: E402
 from patrol.mapping import SCAN3D_PERIOD_S, SCAN_PERIOD_S, MappingSession  # noqa: E402
+from patrol.scene import build_scene_xml  # noqa: E402
 from patrol.navigator import Navigator  # noqa: E402
 from patrol.perception import DepthCameraPerception  # noqa: E402
 from patrol.robot import QuadrupedSim  # noqa: E402
@@ -45,8 +47,12 @@ def lan_ip() -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Explorer quadruped sim + LAN waypoint web")
-    parser.add_argument("--map", default=str(DEFAULT_MAP_YAML))
-    parser.add_argument("--waypoints", default=str(DEFAULT_WAYPOINTS_YAML))
+    parser.add_argument("--scene", choices=("flat", "terrain"), default="flat",
+                        help="flat=默认平地场地；terrain=坡道/台阶/拱门 3D 地形场景")
+    parser.add_argument("--map", default=None,
+                        help="地图 yaml；不传时 flat 用 demo_map，terrain 用 demo_terrain（不存在则空白未知图）")
+    parser.add_argument("--waypoints", default=None,
+                        help="标定点文件；不传时 flat 用 maps/waypoints.yaml，terrain 用 maps/terrain_waypoints.yaml")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--fast", action="store_true", help="do not pace simulation to wall clock")
@@ -56,11 +62,33 @@ def main() -> int:
     parser.add_argument("--no-guard", action="store_true", help="disable the rollout safety guard")
     args = parser.parse_args()
 
-    omap = OccupancyMap.load(args.map)
+    scene = args.scene
+    boxes, dyn_obs = scene_layout(scene)
+    scene_xml = str(build_scene_xml(boxes=boxes, dynamic=dyn_obs)) if scene == "terrain" else None
+
+    if args.map is None:
+        if scene == "terrain":
+            p = MAPS_DIR / "demo_terrain.yaml"
+            args.map = str(p) if p.is_file() else None
+        else:
+            args.map = str(DEFAULT_MAP_YAML)
+    if args.waypoints is None:
+        args.waypoints = (str(DEFAULT_WAYPOINTS_YAML) if scene == "flat"
+                          else str(MAPS_DIR / "terrain_waypoints.yaml"))
+    if args.map:
+        omap = OccupancyMap.load(args.map)
+    else:
+        import numpy as np
+        n = int(round(MAP_SIZE / MAP_RESOLUTION))
+        omap = OccupancyMap(occ=np.zeros((n, n), dtype=bool), unknown=np.ones((n, n), dtype=bool),
+                            resolution=MAP_RESOLUTION, origin=MAP_ORIGIN)
     session = AnnotationSession(omap, args.waypoints)
-    robot = QuadrupedSim()
+    robot = QuadrupedSim(scene_xml=scene_xml, dynamic_obstacles=dyn_obs)
     perception = DepthCameraPerception()
-    guard = None if args.no_guard else QuadrupedSafetyGuard(robot, omap)
+    if args.no_guard or (scene == "terrain" and not ((~omap.occ) & (~omap.unknown)).any()):
+        guard = None
+    else:
+        guard = QuadrupedSafetyGuard(robot, omap)
     nav = Navigator(omap, guard=guard)
     mapping = MappingSession()
     robot.settle(0.6)
@@ -76,7 +104,7 @@ def main() -> int:
             map3d = Map3D.load(p3)
         except Exception as exc:
             print(f"[explorer-patrol] 3D map load failed ({exc}); re-baking")
-    if map3d is None:
+    if map3d is None and scene != "terrain":
         try:
             map3d = Map3D(origin=omap.origin, size_m=omap.width * omap.resolution,
                           resolution=omap.resolution)
@@ -88,13 +116,22 @@ def main() -> int:
             print(f"[explorer-patrol] 3D 点云烘焙失败: {exc}")
             map3d = Map3D(origin=omap.origin, size_m=omap.width * omap.resolution,
                           resolution=omap.resolution)
+    if map3d is None:
+        map3d = Map3D(origin=omap.origin, size_m=omap.width * omap.resolution,
+                      resolution=omap.resolution)
+    if scene == "terrain":
+        # 2.5D terrain-aware planning: slope / step-height / free-ceiling constraints
+        nav.map3d = map3d
+    if scene == "terrain":
+        print(f"[explorer-patrol] 场景: terrain（坡道/台阶/拱门），2.5D 地形感知规划已启用"
+              f"（坡度≤{nav.max_slope_deg:.0f}°、台阶≤{nav.max_step_m:.2f} m、净高≥{nav.min_ceiling_m:.2f} m）")
 
     runtime = PatrolRuntime(omap, session, nav, mapping=mapping, map3d=map3d)
     server = PatrolServer(runtime, host=args.host, port=args.port)
     server.start()
 
     ip = lan_ip()
-    print(f"[explorer-patrol] map: {args.map}  ({omap.width}x{omap.height} @ {omap.resolution} m)")
+    print(f"[explorer-patrol] map: {args.map or '(空白未知地图)'}  ({omap.width}x{omap.height} @ {omap.resolution} m)  scene={scene}")
     if session.load_warning:
         print(f"[explorer-patrol] 警告: {session.load_warning}")
     print(f"[explorer-patrol] 页面   http://{ip}:{server.port}/          (本机 http://127.0.0.1:{server.port}/)")
@@ -123,15 +160,28 @@ def main() -> int:
             for _ in range(steps_per_tick):
                 robot.update_dynamic_obstacles()
                 robot.step()
-            if runtime.active_mode == "mapping" and robot.sim_time - last_map_scan >= SCAN_PERIOD_S - 1e-9:
-                mapping.scan(robot, robot.m, robot.d)
-                last_map_scan = robot.sim_time
-            if runtime.active_mode == "mapping" and robot.sim_time - last_map3d >= SCAN3D_PERIOD_S - 1e-9:
-                try:
-                    mapping.scan3d(robot, robot.m, robot.d)
-                except Exception as exc:
-                    print(f"[explorer-patrol] scan3d error: {exc}")
-                last_map3d = robot.sim_time
+            if runtime.active_mode == "mapping" and scene == "terrain":
+                # 3D terrain mapping: build the point cloud, then derive the 2D free/occupied
+                # grid from the terrain classification (ramp/stairs/arch passable, walls blocked)
+                if robot.sim_time - last_map3d >= SCAN3D_PERIOD_S - 1e-9:
+                    try:
+                        mapping.scan3d(robot, robot.m, robot.d, ground_fill=True,
+                                       gf_az=36, gf_step=0.30, gf_range=5.0)
+                        mapping.sync_terrain_occupancy(nav.max_slope_deg, nav.max_step_m,
+                                                       nav.min_ceiling_m)
+                    except Exception as exc:
+                        print(f"[explorer-patrol] scan3d/terrain error: {exc}")
+                    last_map3d = robot.sim_time
+            elif runtime.active_mode == "mapping":
+                if robot.sim_time - last_map_scan >= SCAN_PERIOD_S - 1e-9:
+                    mapping.scan(robot, robot.m, robot.d)
+                    last_map_scan = robot.sim_time
+                if robot.sim_time - last_map3d >= SCAN3D_PERIOD_S - 1e-9:
+                    try:
+                        mapping.scan3d(robot, robot.m, robot.d)
+                    except Exception as exc:
+                        print(f"[explorer-patrol] scan3d error: {exc}")
+                    last_map3d = robot.sim_time
             if robot.sim_time - last_sense >= PERCEPTION_PERIOD - 1e-9:
                 tracks = perception.sense(robot.m, robot.d, robot, robot.sim_time)
                 last_sense = robot.sim_time

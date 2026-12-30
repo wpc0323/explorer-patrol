@@ -13,7 +13,7 @@ def test_map3d_heightmap_cloud_and_roundtrip(tmp_path):
     floor = np.column_stack([xx.ravel(), yy.ravel(), np.zeros(xx.size)])
     ramp = np.column_stack([np.linspace(1.5, 2.5, 30), np.full(30, 0.5),
                             np.linspace(0.0, 0.4, 30)])
-    wall = np.column_stack([np.full(30, -2.0), np.linspace(-1.0, 1.0, 30),
+    wall = np.column_stack([np.full(30, -2.0), np.full(30, 0.0),
                             np.linspace(0.0, 1.2, 30)])
     n = m.integrate(np.vstack([floor, ramp, wall]))
     assert n == floor.shape[0] + 60
