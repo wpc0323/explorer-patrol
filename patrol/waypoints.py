@@ -22,6 +22,8 @@ class Waypoint:
     x: float
     y: float
     kind: str = "point"
+    z: float = 0.0
+    yaw: float = 0.0
 
     @property
     def xy(self) -> Tuple[float, float]:
@@ -69,7 +71,8 @@ class WaypointStore:
         for item in raw.get("waypoints", []) or []:
             name = str(item["name"]).strip()
             pts.append(Waypoint(name=name, label=str(item.get("label", name)).strip() or name,
-                                x=float(item["x"]), y=float(item["y"]), kind=str(item.get("kind", "point"))))
+                                x=float(item["x"]), y=float(item["y"]), kind=str(item.get("kind", "point")),
+                                z=float(item.get("z", 0.0)), yaw=float(item.get("yaw", 0.0))))
         return cls(pts, loop=bool(raw.get("loop", True)))
 
     def save(self, path: str | Path) -> None:
@@ -92,6 +95,13 @@ class WaypointStore:
 
     def to_dict(self) -> List[Dict]:
         return [asdict(w) for w in self.waypoints]
+
+    def set_pose(self, name: str, z: Optional[float] = None, yaw: Optional[float] = None) -> None:
+        wp = self._require(name)
+        if z is not None:
+            wp.z = float(z)
+        if yaw is not None:
+            wp.yaw = float(yaw)
 
     # ---------- validation ----------
     def check_labels(self) -> Optional[str]:
@@ -147,7 +157,7 @@ class WaypointStore:
             raise ValueError("该位置不在可通行区域内（距离障碍物太近）")
         name = f"W{self._next_index}"
         candidate = Waypoint(name=name, label=normalize_label(label or name), x=snapped[0], y=snapped[1],
-                             kind="start" if not self.waypoints else "point")
+                             kind="start" if not self.waypoints else "point", z=0.0, yaw=0.0)
         self.waypoints.append(candidate)
         self._next_index += 1
         self._reindex_kinds()

@@ -170,7 +170,7 @@ def test_goto_flow_and_publish(running_server):
     assert st["nav"]["target"]["x"] == pytest.approx(1.0, abs=0.06)
     assert st["obstacles"][0]["id"] == 3
     assert st["fov"]["hfov_deg"] == 86.0
-    assert st["pose"] == {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    assert st["pose"] == {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0}
 
     s, r = _post(base, "/api/goto_waypoint", {"name": "W1"})
     assert s == 200 and r["ok"] is True

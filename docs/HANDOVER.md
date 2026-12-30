@@ -33,7 +33,9 @@
 | 动态避障 + 影子 rollout 安全防护（仿真） | ✅ | 近距硬停 0.78 m；禁行圆 A* 绕行；五级降级防护；真机主要靠距离/速度限幅与看门狗 |
 | 真机本体后端 + 网页遥控 | ✅ 已在真机验证 | 位姿读取、分块速度、看门狗、只读模式、WALK 自动切换、最小线速度抬升；**「只偏不走」已修** |
 | 真机激光雷达 ROS2 桥 | ✅ 已在真机验证 | 自定义消息 `custom_msg/msg/LivoxPointcloud` → 360 格 2D 扫描 → HTTP 注入 |
-| 自动测试 | ✅ 68 passed | 无需真机；真机后端用假 SDK 注入测试 |
+| 3D 点云 / 高度图 / z·yaw 标定（仿真先行） | ✅ 仿真完成 | 网页「3D 点云」视图（Three.js 离线）、`/api/map3d`、建图时累积 3D 点云并存 `maps/<name>.3d.npz`、标定表格 z/yaw 可编辑 + 「采当前位姿」；真机 3D 点云桥尚未接入 |
+| 导航平滑（仿真 + 真机后端） | ✅ 已实现 | 路径 Chaikin 圆角 + 连续曲率转向（大角度才原地转）；真机后端块内多段平滑速度序列 |
+| 自动测试 | ✅ 76 passed | 无需真机；真机后端用假 SDK 注入测试 |
 | RealSense 深度相机接入真机红点 | ⏳ 未做 | ROS2 话题 `/camera/camera2/image_depth` 存在，暂未使用 |
 | 真机位姿纠偏 / 回环 / SLAM | ⏳ 未做 | 目前完全用 SDK `pos_body/ori_body`，长时间行走会漂移 |
 
@@ -92,7 +94,7 @@ python scripts/run_server.py --map maps/xxx.yaml --waypoints maps/real_waypoints
 
 ```powershell
 python -m pytest -q tests
-# 期望：68 passed
+# 期望：76 passed
 ```
 
 - `tests/conftest.py` 是 `session` 级共享同一个仿真 `robot`，节省内存；**不要**并发开多个 MuJoCo 仿真或同时跑多份 pytest。
@@ -260,11 +262,14 @@ explorer-patrol/
 │  ├─ safety.py                 # QuadrupedSafetyGuard：影子 MjData rollout，五级降级
 │  ├─ perception.py             # DepthCameraPerception：仿真深度射线 + 红点跟踪 + FOV
 │  ├─ real_sensors.py           # 真机：lidar_points_to_scan() + ScanPerception（地图差分红点）
+│  ├─ map3d.py                  # 3D 点云 + 2.5D 高度图/坡度/地形分类、MuJoCo 3D 射线、npz 存取
 │  ├─ real_backend.py           # RealQuadruped：dobot_quad 包装（只读/分块/看门狗/WALK/抬升）
 │  └─ server.py                 # PatrolRuntime + ThreadingHTTPServer + 全部 JSON 接口
 ├─ web/
-│  ├─ control.html              # 单页三模式结构
+│  ├─ control.html              # 单页三模式 + 2D/3D 视图切换
 │  ├─ common.js                 # PatrolMap 渲染（四态/膨胀/路径/红点/FOV）、fetch、refreshMap
+│  ├─ view3d.js                 # Three.js 3D 点云/高度图/路径/航点/机械狗视图
+│  ├─ vendor/                   # three.min.js、OrbitControls.js（离线）
 │  └─ style.css
 ├─ scripts/
 │  ├─ run_server.py             # 仿真入口（MuJoCo + ONNX，CLI 解析、主循环）
@@ -272,7 +277,7 @@ explorer-patrol/
 │  ├─ real_sensor_bridge.py     # ROS2 雷达桥（系统 python3；--dry-run）
 │  ├─ make_demo_map.py          # 生成 maps/demo_map.*
 │  └─ probe/                    # 早期真机探测脚本与记录（历史资料，可不改）
-└─ tests/                       # 68 个 pytest（仿真/假 SDK/离线数据）
+└─ tests/                       # 76 个 pytest（仿真/假 SDK/离线数据）
 ```
 
 ### 建议阅读顺序（半天上手）
@@ -441,7 +446,7 @@ explorer-patrol/
 ## 8. 测试与验证现状
 
 ```bash
-python -m pytest -q tests        # 68 passed
+python -m pytest -q tests        # 76 passed
 ```
 
 测试分布（改哪块先跑对应文件）：

@@ -317,6 +317,60 @@ class OccupancyMap:
             i = j
         return out
 
+    def smooth_path(self, pts: List[Point], radius: float = 0.0, extra: float = 0.0,
+                    iterations: int = 2, resample_step: float = 0.08) -> List[Point]:
+        """Round the corners of a LOS-compacted polyline with Chaikin corner cutting.
+
+        Every smoothing pass is validated against the inflated free-space mask; if a
+        pass would cut into an obstacle the previous (safe) polyline is kept.  Two-point
+        straight paths are returned unchanged so simple cases stay exact.  The result is
+        resampled at ~``resample_step`` so the pure-pursuit controller always has a
+        dense, smooth path to follow (fewer stop/steer oscillations at corners).
+        """
+        if not pts:
+            return []
+        cur = [(float(p[0]), float(p[1])) for p in pts]
+        if len(cur) <= 2:
+            return cur
+        free = self.free_mask(radius, extra)
+        for _ in range(max(0, int(iterations))):
+            nxt: List[Point] = [cur[0]]
+            for a, b in zip(cur[:-1], cur[1:]):
+                q = (0.75 * a[0] + 0.25 * b[0], 0.75 * a[1] + 0.25 * b[1])
+                r = (0.25 * a[0] + 0.75 * b[0], 0.25 * a[1] + 0.75 * b[1])
+                if math.hypot(q[0] - nxt[-1][0], q[1] - nxt[-1][1]) > 1e-6:
+                    nxt.append(q)
+                if math.hypot(r[0] - q[0], r[1] - q[1]) > 1e-6:
+                    nxt.append(r)
+            if math.hypot(cur[-1][0] - nxt[-1][0], cur[-1][1] - nxt[-1][1]) > 1e-6:
+                nxt.append(cur[-1])
+            if all(self._segment_free_mask(a, b, free) for a, b in zip(nxt[:-1], nxt[1:])):
+                cur = nxt
+            else:
+                break
+        if resample_step <= 0 or len(cur) < 2:
+            return cur
+        # arc-length resample, preserving both endpoints
+        cum = [0.0]
+        for a, b in zip(cur[:-1], cur[1:]):
+            cum.append(cum[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+        total = cum[-1]
+        if total <= 1e-6:
+            return cur
+        n = max(1, int(round(total / max(resample_step, self.resolution * 0.5))))
+        out: List[Point] = [cur[0]]
+        seg = 0
+        for k in range(1, n):
+            s = total * k / n
+            while seg < len(cur) - 2 and cum[seg + 1] < s:
+                seg += 1
+            a, b = cur[seg], cur[seg + 1]
+            seg_len = cum[seg + 1] - cum[seg]
+            u = 0.0 if seg_len < 1e-9 else (s - cum[seg]) / seg_len
+            out.append((a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u))
+        out.append(cur[-1])
+        return out
+
 
 # ---------------- PGM / PNG codecs ----------------
 def read_pgm(path: str | Path) -> np.ndarray:

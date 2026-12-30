@@ -32,6 +32,7 @@ except Exception:  # pragma: no cover
 from .arena import MAP_ORIGIN, MAP_RESOLUTION, MAP_SIZE
 from .config import MAPS_DIR
 from .gridmap import OccupancyMap, encode_png
+from .map3d import Map3D, raycast_points
 from .scene import STATIC_PREFIX
 
 LIDAR_RANGE_M = 6.0
@@ -43,6 +44,7 @@ FREE_LOGODDS = 0.35
 MAX_LOGODDS = 4.0
 OCC_THRESHOLD = 0.35
 SCAN_PERIOD_S = 0.12         # ~8 Hz virtual lidar
+SCAN3D_PERIOD_S = 0.35       # ~3 Hz 3D point-cloud scan while mapping
 CLEAR_DISC_M = 0.38          # the robot's own footprint is swept free around each pose
 
 
@@ -53,6 +55,9 @@ class MappingSession:
         self.origin = (float(origin[0]), float(origin[1]))
         self.width = int(round(size_m / resolution))
         self.height = int(round(size_m / resolution))
+        self.size_m = float(size_m)
+        self.map3d = Map3D(origin=self.origin, size_m=self.size_m, resolution=self.resolution)
+        self.scans3d = 0
         self.out_dir = out_dir if out_dir is not None else MAPS_DIR
         self.lock = threading.RLock()
         self.log_odds = np.zeros((self.height, self.width), dtype=np.float32)
@@ -148,6 +153,21 @@ class MappingSession:
             self.last_scan_t = robot.sim_time
             return True
 
+    def scan3d(self, robot, model, data, **kwargs) -> int:
+        """Integrate one 3D lidar ring frame (simulation) into the 3D cloud/height map."""
+        if mujoco is None:
+            raise RuntimeError("MappingSession.scan3d 需要 MuJoCo 仿真环境")
+        x, y, yaw = robot.pose()
+        try:
+            sensor_z = float(data.qpos[2]) + 0.18
+        except Exception:
+            sensor_z = LIDAR_HEIGHT_M
+        pts = raycast_points(model, data, x, y, yaw, sensor_z=sensor_z, **kwargs)
+        n = self.map3d.integrate(pts)
+        with self.lock:
+            self.scans3d += 1
+        return n
+
     def _update_vec(self, xs: np.ndarray, ys: np.ndarray, delta: float) -> None:
         """Vectorised log-odds update for many sample points (free: delta<0, hit: delta>0)."""
         if xs.size == 0:
@@ -241,6 +261,8 @@ class MappingSession:
             "trail": [[p[0], p[1]] for p in trail],
             "trail_length_m": round(total_len, 2),
             "saved_to": saved_to,
+            "scans3d": self.scans3d,
+            "cloud3d": self.map3d.stats(),
             "map_b64": base64.b64encode(self.to_png()).decode("ascii"),
         }
 
@@ -255,10 +277,18 @@ class MappingSession:
             out_yaml = self.out_dir / f"{name}.yaml"
             omap = OccupancyMap(occ=occ, unknown=unknown, resolution=self.resolution, origin=self.origin)
             omap.save(out_yaml, image_name=f"{name}.pgm")
+            out_3d = self.out_dir / f"{name}.3d.npz"
+            try:
+                self.map3d.save(out_3d)
+            except Exception:
+                out_3d = None
             self.saved_to = str(out_yaml)
             msg = (f"已保存 {name}.pgm/.yaml（已知 {float(self.seen.mean()) * 100:.1f}%）；"
                    "地图已生效，标定/导航模式可直接使用")
-        return {"ok": True, "message": msg, "saved_to": str(out_yaml), "name": name}, 200
+        payload = {"ok": True, "message": msg, "saved_to": str(out_yaml), "name": name}
+        if out_3d is not None:
+            payload["saved_3d_to"] = str(out_3d)
+        return payload, 200
 
     def clear(self) -> Tuple[Dict, int]:
         with self.lock:
@@ -266,6 +296,8 @@ class MappingSession:
             self.seen[:] = False
             self.trail = []
             self.scans = 0
+            self.scans3d = 0
+            self.map3d.clear()
             self.saved_to = None
             self.last_scan_t = -1e9
         return {"ok": True, "message": "已清空建图结果，重新开始扫描"}, 200

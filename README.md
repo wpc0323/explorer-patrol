@@ -22,6 +22,8 @@ DOBOT Explorer 四足机器人的**动态建图、标点导航与循环巡检**�
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
+| **3D 点云 / 高度图 / z·yaw 标定**（仿真先行） | ✅ 仿真完成（真机点云桥后续接入） | 网页顶栏可切「2D 地图 / 3D 点云」：3D 视图用 Three.js 显示按高度着色的点云、2.5D 高度网格（平地/坡面/凸起分类）、路径、航点（含 yaw 指向与标签）、机械狗与红点，支持鼠标旋转/平移/缩放；建图模式实时累积 3D 点云并随地图保存为 `maps/<name>.3d.npz`（热切换一起加载）；标定表格新增 **z [m] / yaw [°]** 可编辑列，新增「采当前位姿」按钮；`/api/map3d` 提供点云/高度图/坡度/分类数据 |
+| **导航平滑**（连续曲率控制） | ✅ 仿真 + 真机后端已实现 | A* 路径经 Chaikin 圆角平滑并按 8 cm 重采样（每步校验不进入障碍）；中等航向误差改为连续比例转向 + 速度平滑衰减，只有大角度（>0.95 rad）才原地转向；接近目标减速不再触发真机 `min_linear` 抬速；真机后端把 0.8 s 单段速度块改为块内多段平滑过渡序列（减少拐弯/直行顿挫） |
 | **S1** 单页网页：控制 + 标定在同一页，局域网访问，实时显示狗位姿 | ✅ 仿真 + 真机 | 一个页面 `/`：顶栏切换「导航模式 / 标定模式 / 建图模式」；服务默认监听 `0.0.0.0:8765`，同一局域网的电脑用浏览器即可访问（真机走有线 `192.168.1.20` 或 WiFi）；`/annotate` 自动跳回主页 |
 | **S2** 地图任意选点 →「前往」+ 循环巡检队列 | ✅ 仿真完成 | 导航模式下点击地图任意安全位置或标定点 → A* 规划 → 四足闭环行走 → 到点停稳（误差约 0.22 m），支持「立即停止」、动态障碍绕行/停车等待、预测式安全防护；右侧「循环巡检队列」可勾选/按顺序加入多个标定点（允许重复），勾上「循环执行」后到末尾自动回到第一个继续，直到「立即停止」，并显示当前第几个 / 已完成段数 / 第几轮（按旧仓库多目标队列循环模式实现） |
 | **S3** 动态障碍红点 + 深度相机视野扇形 | ✅ 仿真完成 | 移动障碍物（人形圆柱）在场景中走动；仿真深度相机按 86° FOV / 4 m 做射线扫描，只把「不属于静态地图的物体」跟踪成红点；离开视野约 0.8 s 后消失；网页画出随狗朝向转动的扇形 |
@@ -177,7 +179,8 @@ source ~/robot_controller_release/ros2_packages/setup.bash
 | GET | `/api/map` | 地图元数据 + 原始栅格（`occ_b64`：0 空闲/1 占用/2 未知；`inflated_b64`：膨胀禁区）+ 相机/吸附/阈值参数 + `map_version` / `map_name`（热切换后自增，前端据此自动刷新） |
 | GET | `/api/state` | 位姿、速度、`obstacles[]`、`fov`、`nav`、`waypoints`、`map_version`、`map_name` |
 | GET | `/api/annotate/state` | 当前标定草稿：`waypoints[]`、`legs[]`（含 A* 路径）、`total_length_m`、`saved` 等 |
-| GET | `/api/mapping/state` | 建图统计（覆盖率、空闲面积、障碍栅格、扫描帧、轨迹）+ base64 PNG 地图 |
+| GET | `/api/mapping/state` | 建图统计（覆盖率、空闲面积、障碍栅格、扫描帧、轨迹、3D 点云统计）+ base64 PNG 地图 |
+| GET | `/api/map3d` | 3D 点云 base64（`cloud_b64`）、2.5D 高度图（`height_b64`）、坡度/地形分类（`slope_b64`/`class_b64`）、`stats` 与 `map_version`；建图模式返回实时累积的 3D 地图 |
 | POST | `/api/mode {mode}` | 切换服务端模式 `nav / annotate / mapping`（离开 mapping 清除遥控） |
 | POST | `/api/teleop {vx,vy,wz}` | 建图模式手动遥控（0.6 s 看门狗；仅 mapping 模式允许；全零即停） |
 | POST | `/api/mapping/save {name}` / `clear` | 保存 `maps/<name>.pgm/.yaml` 并热切换为新地图（返回 `map_version / map_name`）/ 清空当前建图 |
@@ -186,8 +189,10 @@ source ~/robot_controller_release/ros2_packages/setup.bash
 | POST | `/api/goto_waypoint {name}` | 前往已标定点（点名或标签均可） |
 | POST | `/api/mission {names:[...], loop:bool}` | 提交巡检队列（按顺序逐点前往；`loop=true` 循环执行直到 `/api/stop`；点名为点名或标签，可重复） |
 | POST | `/api/stop` | 立即停止 |
-| POST | `/api/annotate/add {x,y}` | 添加过程点（吸附 + A* 校验；失败返回 400/409 与完整草稿） |
+| POST | `/api/annotate/add {x,y,z?,yaw?}` | 添加过程点（吸附 + A* 校验；z 不传时取 3D 高度图地面高度；失败返回 400/409 与完整草稿） |
 | POST | `/api/annotate/set_label {name,label}` | 修改标签（唯一性校验；锁定后 409） |
+| POST | `/api/annotate/set_pose {name,z?,yaw?}` | 修改过程点的 z / yaw（标定锁定后 409） |
+| POST | `/api/annotate/capture` | 采当前位姿：把机械狗当前 (x, y, z, yaw) 保存为新过程点（z 取高度图地面高度） |
 | POST | `/api/annotate/undo` / `clear` | 撤销上一点 / 清空草稿（锁定后 409） |
 | POST | `/api/annotate/save` / `reload` | 校验并保存（写 YAML + 审计 JSON 并锁定）/ 重新载入已保存并解锁 |
 | POST | `/api/shutdown` | 停止服务 |
@@ -228,7 +233,7 @@ cd ~/explorer-patrol-linux/explorer-patrol
 
 ```bash
 python -m pytest -q tests
-# 68 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/校验/无 scipy 距离变换回退、
+# 76 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/路径圆角平滑/校验/无 scipy 距离变换回退、
 # 标定会话（吸附/转角分类/撤销清空/保存格式与审计/锁定与重载/标签冲突）、
 # 手动建图（单帧扫图/动态障碍透明/多帧成图并保存重载/A* 可用/清空/保存校验）、
 # 真机传感器（雷达点云→2D扫描条带/安装TF/PointCloud2 解析/真实扫描建图保存/扫描红点跟踪消失）、
@@ -250,7 +255,8 @@ explorer-patrol/
 ├─ patrol/
 │  ├─ arena.py             场地（静态墙/柱 + 动态障碍轨迹 + 起点 + 相机参数）
 │  ├─ config.py            路径与常量
-│  ├─ gridmap.py           PGM/YAML、膨胀、净距、A*(禁行圆)、视线压缩、吸附
+│  ├─ gridmap.py           PGM/YAML、膨胀、净距、A*(禁行圆)、视线压缩、路径平滑、吸附
+│  ├─ map3d.py             3D 点云 + 2.5D 高度图/坡度/地形分类、npz 存取、MuJoCo 3D 射线
 │  ├─ waypoints.py         标定点数据结构、标签规范化、WaypointStore
 │  ├─ annotation.py        标定会话（旧 annotate_waypoints 完整逻辑）+ YAML/审计导出
 │  ├─ scene.py             运行时 MuJoCo 场景拼装
@@ -262,7 +268,8 @@ explorer-patrol/
 │  ├─ real_backend.py      真机后端：dobot_quad 本体 SDK 读位姿 + 分块 velocity_sequence
 │  ├─ navigator.py         任务状态机 + 纯追踪 + 动态绕行/停车 + 防护接入 + 真机单位/禁用前往
 │  └─ server.py            HTTP 服务、PatrolRuntime、地图热切换 reload_map
-├─ web/                    control.html（三模式单页）/ common.js / style.css
+├─ web/                    control.html（三模式单页 + 2D/3D 视图切换）/ common.js / view3d.js / style.css
+│  └─ vendor/              three.min.js、OrbitControls.js（离线 3D 视图依赖）
 ├─ maps/                   demo_map.pgm|yaml、waypoints.yaml（真机保存的地图也写这里）
 ├─ scripts/
 │  ├─ make_demo_map.py
@@ -270,7 +277,7 @@ explorer-patrol/
 │  ├─ run_real.py          真机模式（本体 SDK + 雷达扫描，无 MuJoCo）
 │  ├─ real_sensor_bridge.py 真机雷达桥（ROS2 Livox 点云 → /api/sensor/scan，系统 python3）
 │  └─ probe/               早期真狗探测脚本、清单、结果模板
-└─ tests/                  68 个自动测试（仿真 / 假 SDK / 离线点云）
+└─ tests/                  76 个自动测试（仿真 / 假 SDK / 离线点云）
 ```
 
 ## 已知限制与下一步

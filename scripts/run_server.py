@@ -21,7 +21,8 @@ sys.path.insert(0, str(ROOT))
 from patrol.annotation import AnnotationSession  # noqa: E402
 from patrol.config import DEFAULT_MAP_YAML, DEFAULT_WAYPOINTS_YAML  # noqa: E402
 from patrol.gridmap import OccupancyMap  # noqa: E402
-from patrol.mapping import SCAN_PERIOD_S, MappingSession  # noqa: E402
+from patrol.map3d import Map3D, bake_scene_points  # noqa: E402
+from patrol.mapping import SCAN3D_PERIOD_S, SCAN_PERIOD_S, MappingSession  # noqa: E402
 from patrol.navigator import Navigator  # noqa: E402
 from patrol.perception import DepthCameraPerception  # noqa: E402
 from patrol.robot import QuadrupedSim  # noqa: E402
@@ -65,7 +66,30 @@ def main() -> int:
     robot.settle(0.6)
     nav.set_pose_from_robot(robot)
 
-    runtime = PatrolRuntime(omap, session, nav, mapping=mapping)
+    # 3D point cloud / height map of the active scene: reuse <map>.3d.npz if saved,
+    # otherwise bake one from a few virtual sensor poses so the web 3D view has data
+    t_bake0 = time.perf_counter()
+    map3d = None
+    p3 = Path(args.map).with_suffix(".3d.npz") if args.map else None
+    if p3 is not None and p3.is_file():
+        try:
+            map3d = Map3D.load(p3)
+        except Exception as exc:
+            print(f"[explorer-patrol] 3D map load failed ({exc}); re-baking")
+    if map3d is None:
+        try:
+            map3d = Map3D(origin=omap.origin, size_m=omap.width * omap.resolution,
+                          resolution=omap.resolution)
+            pts = bake_scene_points(robot.m, robot.d)
+            map3d.integrate(pts)
+            print(f"[explorer-patrol] 3D 点云已烘焙: {map3d.stats()['points']} 点 / "
+                  f"{map3d.stats()['known_percent']}% 高度格 ({time.perf_counter() - t_bake0:.2f} s)")
+        except Exception as exc:
+            print(f"[explorer-patrol] 3D 点云烘焙失败: {exc}")
+            map3d = Map3D(origin=omap.origin, size_m=omap.width * omap.resolution,
+                          resolution=omap.resolution)
+
+    runtime = PatrolRuntime(omap, session, nav, mapping=mapping, map3d=map3d)
     server = PatrolServer(runtime, host=args.host, port=args.port)
     server.start()
 
@@ -91,6 +115,7 @@ def main() -> int:
     last_sense = -1e9
     last_pub = -1e9
     last_map_scan = -1e9
+    last_map3d = -1e9
     t_wall_start = time.perf_counter()
     try:
         while runtime.running:
@@ -101,6 +126,12 @@ def main() -> int:
             if runtime.active_mode == "mapping" and robot.sim_time - last_map_scan >= SCAN_PERIOD_S - 1e-9:
                 mapping.scan(robot, robot.m, robot.d)
                 last_map_scan = robot.sim_time
+            if runtime.active_mode == "mapping" and robot.sim_time - last_map3d >= SCAN3D_PERIOD_S - 1e-9:
+                try:
+                    mapping.scan3d(robot, robot.m, robot.d)
+                except Exception as exc:
+                    print(f"[explorer-patrol] scan3d error: {exc}")
+                last_map3d = robot.sim_time
             if robot.sim_time - last_sense >= PERCEPTION_PERIOD - 1e-9:
                 tracks = perception.sense(robot.m, robot.d, robot, robot.sim_time)
                 last_sense = robot.sim_time

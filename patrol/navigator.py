@@ -18,7 +18,8 @@ from .waypoints import Waypoint
 
 # ---- command calibration of the official ONNX policy (measured in sim) ----
 TURN_CMD = 0.60          # |wz| command used when rotating (gives ~0.55 rad/s)
-TURN_MIN_ERR = 0.45      # heading error (rad) above which we rotate in place
+TURN_MIN_ERR = 0.45      # legacy threshold (kept for compatibility with old configs)
+SPIN_ERR = 0.95          # only spin in place for big heading errors (~54 deg), else curve smoothly
 TURN_DRIVE_ERR = 0.16    # heading error above which we steer while walking
 STEER_CMD = 0.40         # |wz| command while walking with a heading error
 SPEED_SLOPE = 0.92       # measured ground speed ~= 0.92 * cmd - 0.13
@@ -61,9 +62,12 @@ class Target:
     y: float
     name: Optional[str] = None
     label: Optional[str] = None
+    z: float = 0.0
+    yaw: float = 0.0
 
     def to_dict(self) -> dict:
         return {"kind": self.kind, "x": round(self.x, 3), "y": round(self.y, 3),
+                "z": round(float(self.z), 3), "yaw": round(float(self.yaw), 4),
                 "name": self.name, "label": self.label}
 
 
@@ -168,7 +172,8 @@ class Navigator:
             if not waypoints:
                 self._reject_goto(Target(kind="point", x=0.0, y=0.0))
                 return self.revision
-            targets = [Target(kind="waypoint", x=float(w.x), y=float(w.y), name=w.name, label=w.label)
+            targets = [Target(kind="waypoint", x=float(w.x), y=float(w.y), name=w.name, label=w.label,
+                              z=float(getattr(w, "z", 0.0)), yaw=float(getattr(w, "yaw", 0.0)))
                        for w in waypoints]
             if not self.goto_enabled:
                 self._reject_goto(targets[0])
@@ -176,24 +181,27 @@ class Navigator:
             self._pending = {"type": "mission", "targets": targets, "loop": bool(loop)}
             return self.revision
 
-    def request_goto_point(self, x: float, y: float) -> int:
+    def request_goto_point(self, x: float, y: float, z: float = 0.0, yaw: float = 0.0) -> int:
         with self._lock:
             self.revision += 1
             if not self.goto_enabled:
-                self._reject_goto(Target(kind="point", x=float(x), y=float(y)))
+                self._reject_goto(Target(kind="point", x=float(x), y=float(y), z=float(z), yaw=float(yaw)))
                 return self.revision
-            self._pending = {"type": "goto", "kind": "point", "x": float(x), "y": float(y)}
+            self._pending = {"type": "goto", "kind": "point", "x": float(x), "y": float(y),
+                             "z": float(z), "yaw": float(yaw)}
             return self.revision
 
     def request_goto_waypoint(self, wp: Waypoint) -> int:
+        wz = float(getattr(wp, "z", 0.0))
+        wyaw = float(getattr(wp, "yaw", 0.0))
         with self._lock:
             self.revision += 1
             if not self.goto_enabled:
                 self._reject_goto(Target(kind="waypoint", x=float(wp.x), y=float(wp.y),
-                                          name=wp.name, label=wp.label))
+                                          name=wp.name, label=wp.label, z=wz, yaw=wyaw))
                 return self.revision
             self._pending = {"type": "goto", "kind": "waypoint", "x": float(wp.x), "y": float(wp.y),
-                             "name": wp.name, "label": wp.label}
+                             "name": wp.name, "label": wp.label, "z": wz, "yaw": wyaw}
             return self.revision
 
     def request_stop(self) -> int:
@@ -274,6 +282,8 @@ class Navigator:
         path = self.omap.astar(start, goal, radius=self.radius, extra=self.extra, avoid=avoid)
         if path is None and self.extra > 0:
             path = self.omap.astar(start, goal, radius=self.radius, extra=0.0, avoid=avoid)
+        if path is not None and not avoid:
+            path = self.omap.smooth_path(path, radius=self.radius, extra=self.extra)
         return path
 
     def _obstacles_near_path(self, obstacles: List[dict], pose, path) -> bool:
@@ -311,7 +321,8 @@ class Navigator:
                 self._completed_legs = 0
             self._start_leg(robot, targets[0], new_mission=True)
             return
-        target = Target(kind=req["kind"], x=req["x"], y=req["y"], name=req.get("name"), label=req.get("label"))
+        target = Target(kind=req["kind"], x=req["x"], y=req["y"], name=req.get("name"), label=req.get("label"),
+                        z=float(req.get("z", 0.0)), yaw=float(req.get("yaw", 0.0)))
         with self._lock:
             self._mission_id += 1
             self._queue = [target]
@@ -575,8 +586,9 @@ class Navigator:
             self.path_index = seg_i
             self._progress = progress
 
-        # lookahead point at progress + 0.45 m along the path
-        s_look = min(total, progress + 0.45)
+        # lookahead point at progress + adaptive distance (dense smoothed path -> no staircase)
+        lookahead = min(0.75, 0.45 + 0.45 * max(0.0, min(self.speed, 0.5)))
+        s_look = min(total, progress + lookahead)
         look = path[-1]
         for i in range(len(path) - 1):
             if cum[i] <= s_look <= cum[i + 1]:
@@ -589,18 +601,25 @@ class Navigator:
         heading = math.atan2(ly - pose[1], lx - pose[0])
         err = wrap_angle(heading - pose[2])
 
-        if abs(err) > TURN_MIN_ERR:
+        if abs(err) > SPIN_ERR:
+            # only spin in place for big heading errors; moderate errors are handled by
+            # continuous steering below so the robot curves through corners instead of
+            # repeatedly stopping and restarting
             cmd = (0.0, 0.0, math.copysign(self.turn_cmd, err))
         else:
-            # slow down near the goal a little
+            # slow down near the goal a little, but never below the RL gait step threshold
             v = self.speed
             if dist_goal < 0.7:
                 if self.real_units:
-                    v = max(0.08, self.speed * 0.6)
+                    v = max(0.30, self.speed * 0.8)
                 else:
-                    v = max(0.20, self.speed * 0.7)
-            vx = (v if self.real_units else speed_to_cmd(v)) * max(0.55, math.cos(err))
-            wz = 0.0 if abs(err) < TURN_DRIVE_ERR else math.copysign(self.steer_cmd, err)
+                    v = max(0.22, self.speed * 0.7)
+            att = 0.35 + 0.65 * max(0.0, math.cos(err))
+            vx = (v if self.real_units else speed_to_cmd(v)) * att
+            steer_limit = max(self.steer_cmd, self.turn_cmd * 0.75)
+            wz = max(-steer_limit, min(steer_limit, 1.8 * err))
+            if abs(err) < 0.02:
+                wz = 0.0
             cmd = (vx, 0.0, wz)
         self._last_cmd = cmd
         self._send_command(robot, cmd)

@@ -26,6 +26,7 @@ from .config import (
     WEB_DIR,
 )
 from .gridmap import OccupancyMap
+from .map3d import Map3D
 from .mapping import MappingSession
 from .navigator import Navigator
 from .waypoints import WaypointStore
@@ -37,7 +38,8 @@ class PatrolRuntime:
     """Shared state between the simulation loop and HTTP handlers."""
 
     def __init__(self, omap: OccupancyMap, session: AnnotationSession, nav: Navigator,
-                 mapping: MappingSession | None = None, map_name: str | None = None):
+                 mapping: MappingSession | None = None, map_name: str | None = None,
+                 map3d: Map3D | None = None):
         self.omap = omap
         self.session = session
         # The store is rebuilt from the annotation draft after every mutation, so
@@ -45,6 +47,9 @@ class PatrolRuntime:
         self.store = WaypointStore(session.as_waypoints(), loop=session.loop)
         self.nav = nav
         self.mapping = mapping if mapping is not None else MappingSession()
+        # 3D point cloud / height map of the active map (display & annotation z);
+        # mapping mode shows the live mapping.map3d instead (see active_map3d()).
+        self.map3d = map3d
         self.active_mode = "nav"
         self._teleop_cmd = None
         self._teleop_until = 0.0
@@ -127,14 +132,31 @@ class PatrolRuntime:
     def publish(self, robot, tracks: list, fov: dict) -> None:
         vx, vy = robot.velocity_world()
         x, y, yaw = robot.pose()
+        try:
+            pz = float(robot.pose_z())
+        except Exception:
+            pz = 0.0
         with self.lock:
             self.latest = {
                 "sim_time": round(robot.sim_time, 2),
-                "pose": {"x": round(x, 3), "y": round(y, 3), "yaw": round(yaw, 4)},
+                "pose": {"x": round(x, 3), "y": round(y, 3), "z": round(pz, 3), "yaw": round(yaw, 4)},
                 "velocity": {"vx": round(vx, 3), "vy": round(vy, 3)},
                 "obstacles": tracks,
                 "fov": fov,
             }
+
+    def active_map3d(self) -> Map3D:
+        with self.lock:
+            if self.active_mode == "mapping":
+                return self.mapping.map3d
+            if self.map3d is not None:
+                return self.map3d
+            return self.mapping.map3d
+
+    def map3d_payload(self) -> dict:
+        m3 = self.active_map3d()
+        with self.lock:
+            return m3.payload(map_version=self.map_version, map_name=self.map_name)
 
     def _build_map_payload(self) -> dict:
         omap = self.omap
@@ -182,6 +204,18 @@ class PatrolRuntime:
             self.map_name = Path(str(yaml_path)).stem
             self.sync_store()
             self._map_payload = self._build_map_payload()
+            # load the saved 3D cloud/height map (if any) together with the 2D map
+            p3 = Path(str(yaml_path)).with_suffix(".3d.npz")
+            if p3.is_file():
+                try:
+                    self.map3d = Map3D.load(p3)
+                except Exception:
+                    self.map3d = Map3D(origin=omap.origin,
+                                       size_m=omap.width * omap.resolution,
+                                       resolution=omap.resolution)
+            else:
+                self.map3d = Map3D(origin=omap.origin, size_m=omap.width * omap.resolution,
+                                   resolution=omap.resolution)
         return omap
 
     def sync_store(self) -> None:
@@ -247,9 +281,13 @@ class _Handler(BaseHTTPRequestHandler):
             return self._redirect("/")
         if path.startswith("/static/"):
             name = path[len("/static/"):]
-            if ".." in name or "/" in name or "\\" in name:
+            if ".." in name or "\\" in name or name.startswith("/"):
                 return self._send_bytes(b"bad path", "text/plain", 400)
-            f = WEB_DIR / name
+            f = (WEB_DIR / name).resolve()
+            try:
+                f.relative_to(WEB_DIR.resolve())
+            except ValueError:
+                return self._send_bytes(b"bad path", "text/plain", 400)
             if not f.is_file():
                 return self._send_bytes(b"not found", "text/plain", 404)
             ctype = mimetypes.guess_type(str(f))[0] or "application/octet-stream"
@@ -258,6 +296,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_bytes(f.read_bytes(), ctype)
         if path == "/api/map":
             return self._send_json(rt.map_payload())
+        if path == "/api/map3d":
+            return self._send_json(rt.map3d_payload())
         if path == "/api/state":
             return self._send_json(rt.state_payload())
         if path == "/api/annotate/state":
@@ -284,7 +324,14 @@ class _Handler(BaseHTTPRequestHandler):
             except (KeyError, TypeError, ValueError):
                 return self._send_json({"ok": False, "error": "缺少坐标 x / y"}, 400)
             rt.clear_teleop()
-            rev = rt.nav.request_goto_point(x, y)
+            try:
+                gz = body.get("z")
+                gyaw = body.get("yaw")
+                if gz is None:
+                    gz = rt.active_map3d().ground_z_at(x, y)
+                rev = rt.nav.request_goto_point(x, y, z=float(gz), yaw=float(gyaw or 0.0))
+            except (TypeError, ValueError):
+                return self._send_json({"ok": False, "error": "坐标 / z / yaw 无效"}, 400)
             return self._send_json({"ok": True, "revision": rev})
         if path == "/api/goto_waypoint":
             name = str(body.get("name", ""))
@@ -373,7 +420,23 @@ class _Handler(BaseHTTPRequestHandler):
         session = rt.session
         try:
             if action == "add":
-                payload, code = session.add(float(body["x"]), float(body["y"]))
+                z = body.get("z")
+                if z is None:
+                    z = rt.active_map3d().ground_z_at(float(body["x"]), float(body["y"]))
+                payload, code = session.add(float(body["x"]), float(body["y"]),
+                                            z=z, yaw=body.get("yaw", 0.0))
+            elif action == "set_pose":
+                payload, code = session.set_pose(str(body.get("name", "")),
+                                                 body.get("z"), body.get("yaw"))
+            elif action == "capture":
+                with rt.lock:
+                    pose = dict(rt.latest.get("pose") or {})
+                if not pose:
+                    return self._send_json({"ok": False, "message": "还没有位姿数据"}, 409)
+                x, y = float(pose.get("x", 0.0)), float(pose.get("y", 0.0))
+                yaw = float(pose.get("yaw", 0.0))
+                z = rt.active_map3d().ground_z_at(x, y)
+                payload, code = session.add(x, y, z=z, yaw=yaw)
             elif action == "set_label":
                 payload, code = session.set_label(str(body.get("name", "")), str(body.get("label", "")))
             elif action == "undo":

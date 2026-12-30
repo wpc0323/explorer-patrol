@@ -128,3 +128,28 @@ def test_slow_command_lifted_and_ready_state_gets_walk_first(fake_sdk):
         assert last["speed_ratio"] == 70
     finally:
         r.close()
+
+
+def test_real_backend_smooth_multi_segment_chunks(fake_sdk):
+    from patrol.real_backend import RealQuadruped
+
+    r = RealQuadruped("robot:50051", speed_ratio=70, chunk_s=0.4, cmd_timeout_s=0.5)
+    try:
+        r.set_command(0.35, 0.0, 0.0)
+        time.sleep(0.12)       # first chunk (from standstill) -> single target segment
+        r.set_command(0.35, 0.0, 0.5)
+        time.sleep(0.3)
+        calls = fake_sdk.instances[0].calls
+        multi = [c for c in calls if len(c["seq"]) > 1]
+        assert multi, "expected a smoothed multi-segment velocity_sequence"
+        seq = multi[-1]["seq"]
+        assert len(seq) >= 3
+        total = sum(s[3] for s in seq)
+        assert total == pytest.approx(0.4, abs=0.02)
+        assert all(s[3] > 0.02 for s in seq)
+        # target reached at the end of the sequence, and linear speed never drops into no-step zone
+        assert seq[-1][0] == pytest.approx(0.35, abs=1e-6)
+        assert seq[-1][2] == pytest.approx(0.5, abs=1e-6)
+        assert all(abs(s[0]) >= 0.30 - 1e-6 for s in seq)
+    finally:
+        r.close()

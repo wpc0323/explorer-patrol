@@ -38,7 +38,8 @@ class RealQuadruped:
                  chunk_s: float = 0.8, cmd_timeout_s: float = 0.6,
                  motion_enabled: bool = True, pose_offset: bool = True,
                  max_vx: float = 0.35, max_vy: float = 0.30, max_wz: float = 0.6,
-                 min_linear: float = 0.30, enable_safety_ready: bool = True):
+                 min_linear: float = 0.30, enable_safety_ready: bool = True,
+                 smooth: bool = True, substep_s: float = 0.1, ramp_frac: float = 0.4):
         from dobot_quad import RobotClient  # only the SDK venv on the robot provides this
 
         self.robot_addr = robot_addr
@@ -52,6 +53,11 @@ class RealQuadruped:
         # RL walk only steps above a minimum speed; lift smaller translation commands
         self.min_linear = float(min_linear)
         self._last_walk_t = -1e9
+        # smooth multi-segment velocity sequences (avoid stop/start jerks at chunk boundaries)
+        self.smooth = bool(smooth)
+        self.substep_s = max(0.05, float(substep_s))
+        self.ramp_frac = max(0.1, min(1.0, float(ramp_frac)))
+        self._last_applied = (0.0, 0.0, 0.0)
 
         self._lock = threading.RLock()
         self._client = RobotClient(robot_addr)
@@ -68,6 +74,7 @@ class RealQuadruped:
         self._cmd = (0.0, 0.0, 0.0)
         self._cmd_stamp = 0.0
         self._pose = (0.0, 0.0, 0.0)
+        self._pose_z = 0.0
         self._vel_world = (0.0, 0.0)
         self._state_name = ""
         self._connected = False
@@ -98,6 +105,8 @@ class RealQuadruped:
             c, sn = math.cos(yaw), math.sin(yaw)
             vx, vy = vel[0], vel[1]
             self._pose = (x, y, yaw)
+            if len(pos) >= 3:
+                self._pose_z = float(pos[2])
             self._vel_world = (c * vx - sn * vy, sn * vx + c * vy)
             self._state_name = str(st.current_state)
             self._connected = True
@@ -181,13 +190,38 @@ class RealQuadruped:
 
     def _send_chunk(self, vx: float, vy: float, wz: float, duration: float) -> None:
         vx, vy = self._shape_linear(vx, vy)
+        target = (float(vx), float(vy), float(wz))
+        dur = float(duration)
+        seq = [(target[0], target[1], target[2], dur)]
+        moving_prev = math.hypot(self._last_applied[0], self._last_applied[1]) > 0.05
+        moving_now = math.hypot(target[0], target[1]) > 0.05
+        if self.smooth and moving_prev and moving_now and dur >= 0.25:
+            # blend from the previously applied command to the new one during the first
+            # part of the chunk, all inside one velocity_sequence call (the SDK blocks
+            # until the sequence ends, so a single smooth multi-segment sequence avoids
+            # abrupt stop/go transitions between chunks)
+            n_sub = max(2, int(round(dur / self.substep_s)))
+            seg_d = dur / n_sub
+            ramp = self.ramp_frac
+            prev = self._last_applied
+            seq = []
+            for i in range(n_sub):
+                u = (i + 1) / n_sub
+                a = min(1.0, u / ramp)
+                a = a * a * (3.0 - 2.0 * a)
+                sx = prev[0] + (target[0] - prev[0]) * a
+                sy = prev[1] + (target[1] - prev[1]) * a
+                sx, sy = self._shape_linear(sx, sy)
+                sw = prev[2] + (target[2] - prev[2]) * a
+                seq.append((float(sx), float(sy), float(sw), float(seg_d)))
         self._client.velocity_sequence(
-            [(float(vx), float(vy), float(wz), float(duration))],
+            seq,
             gait="walk",
             speed_ratio=self.speed_ratio,
             stand_down_after=False,
             show_progress=False,
         )
+        self._last_applied = target
 
     # ------------------------------------------------------------ robot API
     @property
@@ -197,6 +231,10 @@ class RealQuadruped:
     def pose(self) -> Tuple[float, float, float]:
         with self._lock:
             return self._pose
+
+    def pose_z(self) -> float:
+        with self._lock:
+            return self._pose_z
 
     def velocity_world(self) -> Tuple[float, float]:
         with self._lock:

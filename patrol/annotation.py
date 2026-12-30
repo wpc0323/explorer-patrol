@@ -93,6 +93,8 @@ class AnnotationSession:
         for i, p in enumerate(self.points):
             p["name"] = f"W{i + 1}"
             p.setdefault("label", p["name"])
+            p.setdefault("z", 0.0)
+            p.setdefault("yaw", 0.0)
             r, c = self.omap.world_to_grid(p["x"], p["y"])
             p["clearance_m"] = float(self.omap.clearance[r, c]) if self.omap.in_bounds(r, c) else 0.0
             p["kind"] = "start" if i == 0 else "pass"
@@ -161,7 +163,8 @@ class AnnotationSession:
                 raise ValueError(f"已有路线中标签“{label}”重复（{existing['name']} 与 {name}）")
             if any(str(p["name"]).casefold() == label.casefold() for p in loaded):
                 raise ValueError(f"已有路线中标签“{label}”与另一个点的点名冲突")
-            loaded.append({"name": name, "x": float(sx), "y": float(sy), "label": label})
+            loaded.append({"name": name, "x": float(sx), "y": float(sy), "label": label,
+                           "z": float(item.get("z", 0.0)), "yaw": float(item.get("yaw", 0.0))})
         if self.loop and len(loaded) >= 2 and self._astar_leg(loaded[-1], loaded[0]) is None:
             raise ValueError("已有路线在 loop 模式下末点回起点不可达，不能载入")
         for i, p in enumerate(loaded):
@@ -201,15 +204,25 @@ class AnnotationSession:
             }
 
     # ------------------------------------------------------------ mutations
-    def add(self, x: float, y: float) -> Tuple[Dict, int]:
+    def add(self, x: float, y: float, z: float | None = None, yaw: float | None = None) -> Tuple[Dict, int]:
         with self.lock:
             if self.saved:
                 return self.payload(ok=False, message="已保存，已锁定；点击「重新载入已保存」后可继续编辑"), 409
             snapped, err = self._snap_click(float(x), float(y))
             if err:
                 return self.payload(ok=False, message=err), 400
+            try:
+                pz = 0.0 if z is None else float(z)
+                pyaw = 0.0 if yaw is None else float(yaw)
+            except (TypeError, ValueError):
+                return self.payload(ok=False, message="z / yaw 必须是数字"), 400
+            if not (math.isfinite(pz) and -2.0 <= pz <= 6.0):
+                return self.payload(ok=False, message="z 超出合理范围（-2 ~ 6 m）"), 400
+            if not math.isfinite(pyaw):
+                return self.payload(ok=False, message="yaw 必须是有限数字"), 400
+            pyaw = wrap_angle(pyaw)
             sx, sy = snapped
-            candidate = {"x": float(sx), "y": float(sy)}
+            candidate = {"x": float(sx), "y": float(sy), "z": pz, "yaw": pyaw}
             if self.points:
                 if self._astar_leg(self.points[-1], candidate) is None:
                     return self.payload(ok=False, message="上一个过程点到该点 A* 不可达，未添加"), 409
@@ -220,8 +233,34 @@ class AnnotationSession:
             dist_shift = math.hypot(sx - float(x), sy - float(y))
             return self.payload(
                 ok=True,
-                message=f"已添加新过程点（默认标签 {candidate['label']}）；吸附位移 {dist_shift:.3f} m",
+                message=(f"已添加新过程点（默认标签 {candidate['label']}，z={pz:.2f} m，"
+                         f"yaw={math.degrees(pyaw):.0f}°）；吸附位移 {dist_shift:.3f} m"),
             ), 200
+
+    def set_pose(self, name: str, z: float | None = None, yaw: float | None = None) -> Tuple[Dict, int]:
+        """Edit z / yaw of an existing draft point (3D annotation support)."""
+        with self.lock:
+            if self.saved:
+                return self.payload(ok=False, message="已保存，已锁定；请先重新载入再编辑"), 409
+            target = next((p for p in self.points if p["name"] == str(name)), None)
+            if target is None:
+                return self.payload(ok=False, message=f"找不到过程点 {name}"), 404
+            try:
+                if z is not None:
+                    pz = float(z)
+                    if not (math.isfinite(pz) and -2.0 <= pz <= 6.0):
+                        return self.payload(ok=False, message="z 超出合理范围（-2 ~ 6 m）"), 400
+                    target["z"] = pz
+                if yaw is not None:
+                    pyaw = float(yaw)
+                    if not math.isfinite(pyaw):
+                        return self.payload(ok=False, message="yaw 必须是有限数字"), 400
+                    target["yaw"] = wrap_angle(pyaw)
+            except (TypeError, ValueError):
+                return self.payload(ok=False, message="z / yaw 必须是数字"), 400
+            self._refresh()
+            return self.payload(ok=True, message=f"{target['name']} 已更新 z={target.get('z', 0.0):.2f} m、"
+                                                 f"yaw={math.degrees(target.get('yaw', 0.0)):.0f}°"), 200
 
     def set_label(self, name: str, label: str) -> Tuple[Dict, int]:
         with self.lock:
@@ -300,6 +339,8 @@ class AnnotationSession:
             rows = []
             for p in self.points:
                 row = {"name": p["name"], "x": round(float(p["x"]), 6), "y": round(float(p["y"]), 6),
+                       "z": round(float(p.get("z", 0.0)), 4),
+                       "yaw": round(float(p.get("yaw", 0.0)), 5),
                        "kind": p["kind"], "label": p["label"]}
                 if p["turn_deg"] is not None:
                     row["turn_deg"] = round(float(p["turn_deg"]), 2)
@@ -343,5 +384,6 @@ class AnnotationSession:
     def as_waypoints(self) -> List[Waypoint]:
         with self.lock:
             self._refresh()
-            return [Waypoint(p["name"], p["label"], float(p["x"]), float(p["y"]), p["kind"])
+            return [Waypoint(p["name"], p["label"], float(p["x"]), float(p["y"]), p["kind"],
+                             float(p.get("z", 0.0)), float(p.get("yaw", 0.0)))
                     for p in self.points]

@@ -16,18 +16,35 @@
     <button id="modeAnn" title="点击地图按顺序添加过程点（标定）">标定模式</button>
     <button id="modeMap" title="WASD 手动遥控机械狗实时建图">建图模式</button>
   </div>
+  <div class="mode-switch view-switch" role="group" aria-label="地图视图">
+    <button id="view2D" class="active" title="2D 栅格地图">2D 地图</button>
+    <button id="view3D" title="3D 点云与高度图">3D 点云</button>
+  </div>
 </header>
 
 <div class="layout">
   <div class="card map-card">
     <div class="map-wrap">
       <canvas id="mapCanvas"></canvas>
+      <canvas id="map3dCanvas" class="hidden"></canvas>
+      <div class="legend legend3d hidden" id="legend3d">
+        <span><b>3D 视图</b>：左键旋转 · 右键平移 · 滚轮缩放</span>
+        <span>点云按高度着色：
+          <i class="hgrad"></i> 低 → 高
+        </span>
+        <span><i class="swatch-box" style="background:#cfd8e3"></i>地面/平地</span>
+        <span><i class="swatch-box" style="background:#f59e0b"></i>坡面</span>
+        <span><i class="swatch-box" style="background:#e74c4c"></i>凸起/障碍</span>
+        <span><i class="swatch-box" style="background:#3b82f6"></i>机械狗</span>
+        <span><i class="swatch-box" style="background:#22c55e"></i>航点/目标</span>
+        <span><i class="swatch-box" style="background:#ef4444"></i>动态障碍红点</span>
+      </div>
       <div class="candidate-bar hidden" id="candidateBar">
         <span id="candidateText"></span>
         <button class="primary small" id="btnGotoCandidate">前往此处</button>
         <button class="small" id="btnCancelCandidate">取消</button>
       </div>
-      <div class="legend">
+      <div class="legend" id="legend2d">
         <span><i class="swatch-box" style="background:#f2f2f2"></i>空闲</span>
         <span><i class="swatch-box" style="background:#1a1d20"></i>占用/墙</span>
         <span><i class="swatch-box" style="background:#5f7579"></i>未知</span>
@@ -90,6 +107,7 @@
         <button class="small" id="btnClear" title="快捷键 C">清空 (C)</button>
         <button class="primary small" id="btnSave" title="快捷键 S">校验并保存 (S)</button>
         <button class="small" id="btnReload" title="丢弃未保存修改，重新载入 maps/waypoints.yaml">重新载入已保存</button>
+        <button class="small" id="btnCapturePose" title="把机械狗当前位姿 (x, y, z, yaw) 保存为新过程点">采当前位姿</button>
       </div>
       <div class="ann-summary" id="annSummary"></div>
       <div class="ann-table-wrap" id="annPoints"></div>
@@ -125,7 +143,10 @@
 </div>
 <div class="toast" id="toast"></div>
 
+<script src="/static/vendor/three.min.js"></script>
+<script src="/static/vendor/OrbitControls.js"></script>
 <script src="/static/common.js"></script>
+<script src="/static/view3d.js"></script>
 <script>
 (() => {
   const STATUS_TEXT = { idle: "空闲", running: "导航中", avoiding: "避让等待", arrived: "已到达", failed: "失败", stopped: "已停止" };
@@ -145,6 +166,11 @@
   let queuedMission = [];
   let wpChecked = new Set();
   let missionWpSig = "";
+  let viewer3d = null;
+  let view3dOn = false;
+  let map3dVersion = null;
+  let map3dLoading = false;
+  let map3dLoadedAt = 0;
 
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmt = (v, n = 2) => Number(v).toFixed(n);
@@ -178,6 +204,43 @@
            : "建图模式：WASD 手动遥控 + 实时建图");
     }
     draw();
+  }
+
+  // ------------------------------------------------------------ 3D point-cloud view
+  async function load3DMap(force) {
+    if (!view3dOn) return;
+    if (map3dLoading && !force) return;
+    map3dLoading = true;
+    try {
+      if (!viewer3d) {
+        viewer3d = new Viewer3D($("#map3dCanvas"));
+        viewer3d.setVisible(view3dOn);
+      }
+      const data = await (await fetch("/api/map3d")).json();
+      viewer3d.setMap(data);
+      map3dVersion = data.map_version;
+      map3dLoadedAt = Date.now();
+      if (lastState) viewer3d.updateState(lastState);
+    } catch (e) {
+      console.warn("load3DMap failed", e);
+      toast("3D 地图加载失败: " + e.message, true);
+    } finally {
+      map3dLoading = false;
+    }
+  }
+
+  function setView3D(on) {
+    view3dOn = !!on;
+    $("#view2D").classList.toggle("active", !view3dOn);
+    $("#view3D").classList.toggle("active", view3dOn);
+    $("#map3dCanvas").classList.toggle("hidden", !view3dOn);
+    $("#legend3d").classList.toggle("hidden", !view3dOn);
+    $("#legend2d").classList.toggle("hidden", view3dOn);
+    canvas.style.display = view3dOn ? "none" : "block";
+    setCandidate(null);
+    if (viewer3d) viewer3d.setVisible(view3dOn);
+    if (view3dOn) load3DMap(true);
+    else if (pmap) { pmap.resize(); draw(); }
   }
 
   // ------------------------------------------------------------ candidate (nav mode)
@@ -251,12 +314,14 @@
       ptsBox.innerHTML = '<div class="empty">还没有点。切到标定模式后先点起点，再依次点每个转弯处。</div>';
     } else {
       ptsBox.innerHTML =
-        `<table class="ann-table"><tr><th>点</th><th>标签（可编辑）</th><th>类型</th><th>x / y [m]</th><th>转角</th><th>净距</th><th></th></tr>` +
+        `<table class="ann-table"><tr><th>点</th><th>标签（可编辑）</th><th>类型</th><th>x / y [m]</th><th>z [m]</th><th>yaw [°]</th><th>转角</th><th>净距</th><th></th></tr>` +
         ps.map((p) => `<tr>
           <td><b>${esc(p.name)}</b></td>
           <td><input class="label-input" data-name="${esc(p.name)}" value="${esc(p.label || p.name)}" maxlength="32" title="修改后按 Enter 或移出焦点即更新标签" ${ann.saved ? "disabled" : ""}></td>
           <td><span class="pill ${esc(p.kind)}">${esc(p.kind)}</span></td>
           <td>${fmt(p.x)} / ${fmt(p.y)}</td>
+          <td><input class="pose-input" data-name="${esc(p.name)}" data-field="z" type="number" step="0.01" value="${fmt(p.z || 0, 2)}" title="路径/地面高度 z（米）" ${ann.saved ? "disabled" : ""}></td>
+          <td><input class="pose-input" data-name="${esc(p.name)}" data-field="yaw" type="number" step="1" value="${fmt((p.yaw || 0) * 180 / Math.PI, 0)}" title="到点朝向 yaw（度）" ${ann.saved ? "disabled" : ""}></td>
           <td>${p.turn_deg == null ? "—" : fmt(p.turn_deg, 1) + "°"}</td>
           <td>${fmt(p.clearance_m)}m</td>
           <td><button class="small" data-goto="${esc(p.name)}" title="导航到该点">前往</button></td>
@@ -266,6 +331,16 @@
         input.addEventListener("change", async () => {
           const data = await annAction("/api/annotate/set_label", { name: input.dataset.name, label: input.value });
           if (data && data.ok !== true) renderAnn();   // revert to the authoritative label
+        });
+      });
+      ptsBox.querySelectorAll("input.pose-input").forEach((input) => {
+        input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") input.blur(); });
+        input.addEventListener("change", async () => {
+          const body = { name: input.dataset.name };
+          if (input.dataset.field === "z") body.z = Number(input.value);
+          else body.yaw = Number(input.value) * Math.PI / 180;
+          const data = await annAction("/api/annotate/set_pose", body);
+          if (data && data.ok !== true) renderAnn();
         });
       });
       ptsBox.querySelectorAll("button[data-goto]").forEach((btn) => {
@@ -298,6 +373,7 @@
     $("#btnClear").disabled = busyAnn || ann.saved || !ps.length;
     $("#btnSave").disabled = busyAnn || ann.saved || ps.length < 2;
     $("#btnReload").disabled = busyAnn;
+    $("#btnCapturePose").disabled = busyAnn || ann.saved;
   }
 
   // ------------------------------------------------------------ map interactions
@@ -396,6 +472,7 @@
       `<span>障碍栅格 <b>${data.occupied_cells}</b></span>` +
       `<span>扫描帧 <b>${data.scans}</b></span>` +
       `<span>轨迹 <b>${fmt(data.trail_length_m)} m</b></span>` +
+      (data.cloud3d ? `<span>3D 点 <b>${data.cloud3d.points}</b></span>` : "") +
       (savedName ? `<span>已保存 <b>${esc(savedName)}</b></span>` : "");
   }
 
@@ -415,7 +492,10 @@
 
   function mappingPollLoop() {
     setTimeout(async () => {
-      if (mode === "mapping") await fetchMappingState();
+      if (mode === "mapping") {
+        await fetchMappingState();
+        if (view3dOn && Date.now() - map3dLoadedAt > 700) load3DMap();
+      }
       mappingPollLoop();
     }, 320);
   }
@@ -438,7 +518,7 @@
 
   function renderMissionWaypoints(waypoints) {
     window.__lastWaypoints = waypoints || [];
-    const sig = window.__lastWaypoints.map((w) => `${w.name}|${w.label}|${w.x}|${w.y}`).join(";");
+    const sig = window.__lastWaypoints.map((w) => `${w.name}|${w.label}|${w.x}|${w.y}|${w.z || 0}|${w.yaw || 0}`).join(";");
     if (sig === missionWpSig) return;
     missionWpSig = sig;
     const box = $("#missionWpList");
@@ -447,7 +527,7 @@
         <input type="checkbox" data-name="${esc(wp.name)}" ${wpChecked.has(wp.name) ? "checked" : ""}>
         <span class="dot ${wp.kind === "start" ? "start" : ""}"></span>
         <div class="grow"><span class="name">${esc(wp.name)}</span>
-          <div class="sub">${esc(wp.label)} · (${fmt(wp.x)}, ${fmt(wp.y)})</div></div>
+          <div class="sub">${esc(wp.label)} · (${fmt(wp.x)}, ${fmt(wp.y)}, z=${fmt(wp.z || 0)}) · yaw ${fmt((wp.yaw || 0) * 180 / Math.PI, 0)}°</div></div>
       </label>`).join("");
     box.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
       cb.addEventListener("change", () => {
@@ -563,6 +643,11 @@
       if (mapMeta && state.map_version != null && state.map_version !== mapMeta.map_version) {
         await refreshMap();
       }
+      if (view3dOn) {
+        if (!map3dVersion || state.map_version !== map3dVersion) await load3DMap(true);
+        else if (mode === "mapping" && Date.now() - map3dLoadedAt > 800) load3DMap();
+        if (viewer3d) viewer3d.updateState(state);
+      }
       draw();
     } catch (e) {
       console.warn("poll failed", e);
@@ -597,6 +682,7 @@
       renderAnn();
       toast(`已切换到新地图${mapMeta.map_name ? " " + mapMeta.map_name : ""}，标定/导航模式立即可用`);
       draw();
+      if (view3dOn) load3DMap(true);
     } catch (e) {
       console.warn("refreshMap failed", e);
     } finally {
@@ -622,6 +708,8 @@
     $("#modeNav").addEventListener("click", () => setMode("nav"));
     $("#modeAnn").addEventListener("click", () => setMode("annotate"));
     $("#modeMap").addEventListener("click", () => setMode("mapping"));
+    $("#view2D").addEventListener("click", () => setView3D(false));
+    $("#view3D").addEventListener("click", () => setView3D(true));
     $("#btnMapSave").addEventListener("click", async () => {
       try {
         const r = await postJSON("/api/mapping/save", { name: $("#mapName").value });
@@ -703,6 +791,7 @@
     $("#btnClear").addEventListener("click", () => annAction("/api/annotate/clear"));
     $("#btnSave").addEventListener("click", () => annAction("/api/annotate/save"));
     $("#btnReload").addEventListener("click", () => annAction("/api/annotate/reload"));
+    $("#btnCapturePose").addEventListener("click", () => annAction("/api/annotate/capture", {}));
 
     window.addEventListener("keydown", (e) => {
       if (e.target && ["INPUT", "TEXTAREA"].includes(e.target.tagName)) return;
@@ -730,7 +819,10 @@
       if (act) releaseAction(act);
     });
     window.addEventListener("blur", () => { if (mode === "mapping") releaseAllTeleop(); });
-    window.addEventListener("resize", () => { if (pmap) { pmap.resize(); draw(); } });
+    window.addEventListener("resize", () => {
+      if (pmap) { pmap.resize(); draw(); }
+      if (viewer3d && view3dOn) viewer3d.resize();
+    });
 
     setMode("nav", true);
     mappingPollLoop();

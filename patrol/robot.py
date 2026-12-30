@@ -172,6 +172,10 @@ class QuadrupedSim:
         q = self.d.qpos
         return float(q[0]), float(q[1]), yaw_from_quat_wxyz(q[3:7])
 
+    def pose_z(self) -> float:
+        """Body height above the floor (m) — map frame z."""
+        return float(self.d.qpos[2])
+
     def velocity_world(self) -> Tuple[float, float]:
         """Measured body velocity rotated into the world frame (m/s)."""
         yaw = self.pose()[2]
