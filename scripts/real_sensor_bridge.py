@@ -22,6 +22,7 @@ Add ``--dry-run`` to only print scan statistics without posting.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import sys
@@ -35,7 +36,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from patrol.real_sensors import BASE_LINK_GROUND_Z, LASER_TF, lidar_points_to_scan  # noqa: E402
+from patrol.real_sensors import (  # noqa: E402
+    BASE_LINK_GROUND_Z, LASER_TF, base_points_to_cloud, base_points_to_scan, lidar_points_to_base,
+)
 
 DTYPE_MAP = {1: np.int8, 2: np.uint8, 3: np.int16, 4: np.uint16,
              5: np.int32, 6: np.uint32, 7: np.float32, 8: np.float64}
@@ -88,8 +91,19 @@ def main() -> int:
     ap.add_argument("--min-height", type=float, default=0.20)
     ap.add_argument("--max-height", type=float, default=1.4)
     ap.add_argument("--min-interval", type=float, default=0.12, help="min seconds between posts")
+    # 3D point cloud (for our own 3D mapping / height map) -> /api/sensor/cloud
+    ap.add_argument("--cloud-url", default=None,
+                    help="默认由 --url 推导（.../api/sensor/scan -> .../api/sensor/cloud）")
+    ap.add_argument("--no-cloud", action="store_true", help="只发 2D 扫描，不发 3D 点云")
+    ap.add_argument("--cloud-interval", type=float, default=0.35, help="3D 点云发送间隔（约 3 Hz）")
+    ap.add_argument("--cloud-voxel", type=float, default=0.08, help="点云体素抽稀尺寸 m")
+    ap.add_argument("--cloud-max-points", type=int, default=6000, help="每帧点云最多点数")
+    ap.add_argument("--cloud-range", type=float, default=6.0, help="点云最大距离 m")
+    ap.add_argument("--cloud-min-height", type=float, default=-0.05, help="点云最低离地高度 m（含地面）")
+    ap.add_argument("--cloud-max-height", type=float, default=1.6, help="点云最高离地高度 m")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    cloud_url = args.cloud_url or (args.url.rsplit("/", 1)[0] + "/cloud")
 
     import rclpy
     from rclpy.node import Node
@@ -104,9 +118,13 @@ def main() -> int:
             self.ready = False
             self.convert = None
             self.last_post = 0.0
+            self.last_cloud_post = 0.0
             self.frames = 0
             self.posts = 0
             self.errors = 0
+            self.cloud_posts = 0
+            self.cloud_errors = 0
+            self.last_cloud_n = 0
             self.last_n = 0
             self.last_valid = 0
             self.last_type = ""
@@ -169,7 +187,9 @@ def main() -> int:
         def _log_tick(self):
             self.get_logger().info(
                 f"frames={self.frames} posted={self.posts} errors={self.errors} "
-                f"last_xyz={self.last_n} valid_bins={self.last_valid}/{args.n_bins} type={self.last_type}")
+                f"last_xyz={self.last_n} valid_bins={self.last_valid}/{args.n_bins} "
+                f"cloud_posts={self.cloud_posts} cloud_pts={self.last_cloud_n} "
+                f"cloud_errors={self.cloud_errors} type={self.last_type}")
 
         def _handle(self, msg, xyz):
             now = time.monotonic()
@@ -182,18 +202,28 @@ def main() -> int:
                 if self.frames <= 3:
                     sample = xyz[:2].round(3).tolist() if self.last_n else []
                     self.get_logger().info(f"first cloud: xyz={self.last_n} sample={sample}")
-                scan = lidar_points_to_scan(
-                    xyz, mount=mount, n_bins=args.n_bins, range_max=args.range_max,
+                base = lidar_points_to_base(xyz, mount=mount)
+                scan = base_points_to_scan(
+                    base, n_bins=args.n_bins, range_max=args.range_max,
                     min_height=args.min_height, max_height=args.max_height,
                     ground_z=BASE_LINK_GROUND_Z)
                 valid = np.isfinite(scan)
                 self.last_valid = int(valid.sum())
+                # 3D cloud (wider height band including the floor) -> our server
+                cloud = None
+                if not args.no_cloud and (now - self.last_cloud_post >= args.cloud_interval):
+                    cloud = base_points_to_cloud(
+                        base, range_max=args.cloud_range, min_height=args.cloud_min_height,
+                        max_height=args.cloud_max_height, ground_z=BASE_LINK_GROUND_Z,
+                        voxel=args.cloud_voxel, max_points=args.cloud_max_points)
+                    self.last_cloud_n = int(cloud.shape[0])
                 if args.dry_run:
                     if self.last_valid:
                         r = scan[valid]
                         self.get_logger().info(
                             f"DRY xyz={self.last_n} valid={self.last_valid} "
-                            f"range min={float(r.min()):.2f} med={float(np.median(r)):.2f} max={float(r.max()):.2f}")
+                            f"range min={float(r.min()):.2f} med={float(np.median(r)):.2f} max={float(r.max()):.2f} "
+                            f"cloud_pts={self.last_cloud_n}")
                     return
                 payload = {
                     "ranges": [None if not np.isfinite(v) else round(float(v), 3) for v in scan],
@@ -208,6 +238,25 @@ def main() -> int:
                 with urllib.request.urlopen(req, timeout=1.0) as resp:
                     resp.read()
                 self.posts += 1
+                if cloud is not None and cloud.shape[0]:
+                    self.last_cloud_post = now
+                    try:
+                        cpayload = {
+                            "points_b64": base64.b64encode(cloud.astype("<f4").tobytes()).decode("ascii"),
+                            "count": int(cloud.shape[0]),
+                            "frame": "base_link",
+                            "source": "livox_mid360",
+                        }
+                        creq = urllib.request.Request(
+                            cloud_url, data=json.dumps(cpayload).encode("utf-8"),
+                            headers={"Content-Type": "application/json"})
+                        with urllib.request.urlopen(creq, timeout=1.0) as resp:
+                            resp.read()
+                        self.cloud_posts += 1
+                    except Exception as cexc:
+                        self.cloud_errors += 1
+                        if self.cloud_errors <= 5 or self.cloud_errors % 50 == 0:
+                            self.get_logger().warn(f"cloud post error: {cexc}")
             except Exception as exc:  # keep node alive even if server is down
                 self.errors += 1
                 if self.errors <= 5 or self.errors % 50 == 0:

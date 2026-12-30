@@ -40,28 +40,33 @@ def _rot_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
     return rz @ ry @ rx
 
 
-def lidar_points_to_scan(points_laser: np.ndarray, mount: dict = None, n_bins: int = 360,
-                         range_max: float = 8.0, min_height: float = 0.20,
-                         max_height: float = 1.4, min_range: float = 0.15,
-                         ground_z: float = BASE_LINK_GROUND_Z) -> np.ndarray:
-    """Project 3D lidar points (laser frame) into a 360-bin 2D range scan in base_link XY.
-
-    Points are moved into base_link using the static mount TF, ground points are
-    dropped by a height band (0.20~1.4 m above ground: keeps walls/furniture/people
-    and rejects floor returns that leak through when the body pitches/sways), and
-    the minimum range per 1-degree bin is kept.
-    Returns float32 array of length n_bins with NaN for bins without a return.
-    """
+def lidar_points_to_base(points_laser: np.ndarray, mount: dict = None) -> np.ndarray:
+    """Transform laser-frame points into the robot base_link frame (static mount TF)."""
     mount = mount or LASER_TF
     pts = np.asarray(points_laser, dtype=np.float64)
     if pts.size == 0:
-        return np.full(n_bins, np.nan, dtype=np.float32)
+        return np.zeros((0, 3), dtype=np.float64)
     pts = pts[np.isfinite(pts).all(axis=1)]
     if pts.shape[0] == 0:
-        return np.full(n_bins, np.nan, dtype=np.float32)
+        return np.zeros((0, 3), dtype=np.float64)
     rot = _rot_matrix(mount["roll"], mount["pitch"], mount["yaw"])
     trans = np.array([mount["x"], mount["y"], mount["z"]], dtype=np.float64)
-    base = pts @ rot.T + trans
+    return pts @ rot.T + trans
+
+
+def base_points_to_scan(base: np.ndarray, n_bins: int = 360, range_max: float = 8.0,
+                        min_height: float = 0.20, max_height: float = 1.4,
+                        min_range: float = 0.15,
+                        ground_z: float = BASE_LINK_GROUND_Z) -> np.ndarray:
+    """Project base_link 3D points into a 360-bin 2D range scan in the XY plane.
+
+    Points are height-filtered (0.20~1.4 m above ground: keeps walls/furniture/people
+    and rejects floor returns) and the minimum range per 1-degree bin is kept.
+    Returns float32 array of length n_bins with NaN for bins without a return.
+    """
+    base = np.asarray(base, dtype=np.float64)
+    if base.size == 0:
+        return np.full(n_bins, np.nan, dtype=np.float32)
     height = base[:, 2] - ground_z
     keep = (height >= min_height) & (height <= max_height)
     if not keep.any():
@@ -79,6 +84,64 @@ def lidar_points_to_scan(points_laser: np.ndarray, mount: dict = None, n_bins: i
     np.minimum.at(out, idx, rng.astype(np.float32))
     out[np.isinf(out)] = np.nan
     return out
+
+
+def lidar_points_to_scan(points_laser: np.ndarray, mount: dict = None, n_bins: int = 360,
+                         range_max: float = 8.0, min_height: float = 0.20,
+                         max_height: float = 1.4, min_range: float = 0.15,
+                         ground_z: float = BASE_LINK_GROUND_Z) -> np.ndarray:
+    """Laser-frame 3D points -> base_link -> 360-bin 2D range scan (see helpers above)."""
+    base = lidar_points_to_base(points_laser, mount)
+    return base_points_to_scan(base, n_bins=n_bins, range_max=range_max,
+                               min_height=min_height, max_height=max_height,
+                               min_range=min_range, ground_z=ground_z)
+
+
+def voxel_downsample(points: np.ndarray, voxel: float = 0.08,
+                     max_points: int = 6000) -> np.ndarray:
+    """Voxel-grid downsample of a 3D point array (N x 3) using per-voxel centroids."""
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    pts = pts[:, :3]
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    if pts.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    q = np.floor(pts / max(float(voxel), 1e-3)).astype(np.int64)
+    q = q - q.min(axis=0)
+    dims = q.max(axis=0) + 1
+    flat = (q[:, 0] * int(dims[1]) + q[:, 1]) * int(dims[2]) + q[:, 2]
+    _, inv = np.unique(flat, return_inverse=True)
+    cnt = np.bincount(inv).astype(np.float64)
+    cx = np.bincount(inv, weights=pts[:, 0]) / cnt
+    cy = np.bincount(inv, weights=pts[:, 1]) / cnt
+    cz = np.bincount(inv, weights=pts[:, 2]) / cnt
+    out = np.column_stack([cx, cy, cz]).astype(np.float32)
+    if out.shape[0] > int(max_points):
+        idx = np.linspace(0, out.shape[0] - 1, int(max_points)).astype(np.int64)
+        out = out[idx]
+    return out
+
+
+def base_points_to_cloud(base: np.ndarray, range_max: float = 6.0,
+                         min_height: float = -0.05, max_height: float = 1.6,
+                         ground_z: float = BASE_LINK_GROUND_Z, voxel: float = 0.08,
+                         max_points: int = 6000) -> np.ndarray:
+    """Base_link 3D points -> filtered & voxel-downsampled 3D cloud for /api/sensor/cloud.
+
+    Uses a wider height band than the 2D scan (includes the floor, ~ -0.05 m above
+    ground, so the 3D height map has ground/terrain points) and voxel-downsamples
+    to keep the HTTP payload small.
+    """
+    base = np.asarray(base, dtype=np.float64)
+    if base.ndim != 2 or base.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    height = base[:, 2] - ground_z
+    rng = np.hypot(base[:, 0], base[:, 1])
+    keep = (height >= min_height) & (height <= max_height) & (rng >= 0.10) & (rng <= range_max)
+    if not keep.any():
+        return np.zeros((0, 3), dtype=np.float32)
+    return voxel_downsample(base[keep], voxel=voxel, max_points=max_points)
 
 
 class ScanTrack:

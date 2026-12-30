@@ -55,6 +55,8 @@ class PatrolRuntime:
         self._teleop_until = 0.0
         self._scan = None
         self._scan_seq = 0
+        self._cloud = None
+        self._cloud_seq = 0
         self.lock = threading.RLock()
         self.latest: dict = {"sim_time": 0.0, "pose": {"x": 0.0, "y": 0.0, "yaw": 0.0},
                              "velocity": {"vx": 0.0, "vy": 0.0},
@@ -127,6 +129,32 @@ class PatrolRuntime:
             if s is None or now - s["stamp"] > max_age_s:
                 return None
             return dict(s)
+
+    # ---------- real 3D point cloud fed by scripts/real_sensor_bridge.py ----------
+    def update_cloud(self, points, frame: str = "base_link", source: str = "lidar") -> int:
+        arr = np.asarray(points, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] < 3 or arr.shape[0] == 0:
+            raise ValueError("点云为空或格式不是 N×3")
+        arr = arr[:, :3]
+        arr = arr[np.isfinite(arr).all(axis=1)]
+        if arr.shape[0] == 0:
+            raise ValueError("点云没有有效点")
+        if arr.shape[0] > 20000:
+            arr = arr[:20000]
+        with self.lock:
+            self._cloud_seq += 1
+            self._cloud = {"seq": self._cloud_seq, "points": arr.copy(), "frame": str(frame),
+                           "source": str(source), "stamp": time.monotonic()}
+            return self._cloud_seq
+
+    def latest_cloud(self, max_age_s: float = 0.8):
+        now = time.monotonic()
+        with self.lock:
+            c = self._cloud
+            if c is None or now - c["stamp"] > max_age_s:
+                return None
+            return {"seq": c["seq"], "points": c["points"], "frame": c["frame"],
+                    "source": c["source"], "stamp": c["stamp"]}
 
     # ---------- called by the simulation loop ----------
     def publish(self, robot, tracks: list, fov: dict) -> None:
@@ -263,7 +291,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length", "0") or 0)
-        if length > 1_000_000:
+        if length > 2_000_000:
             raise ValueError("请求体过大")
         raw = self.rfile.read(length) if length > 0 else b"{}"
         return json.loads(raw.decode("utf-8") or "{}")
@@ -307,6 +335,11 @@ class _Handler(BaseHTTPRequestHandler):
             payload["teleop_active"] = rt.teleop_command() is not None
             payload["mode"] = rt.active_mode
             return self._send_json(payload)
+        if path == "/api/sensor/cloud":
+            c = rt.latest_cloud(max_age_s=5.0)
+            return self._send_json({"ok": True, "has_cloud": c is not None,
+                                    "seq": 0 if c is None else c["seq"],
+                                    "count": 0 if c is None else int(c["points"].shape[0])})
         return self._send_bytes(b"not found", "text/plain", 404)
 
     # ---------- POST ----------
@@ -392,6 +425,21 @@ class _Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError) as exc:
                 return self._send_json({"ok": False, "error": str(exc)}, 400)
             return self._send_json({"ok": True, "seq": seq})
+        if path == "/api/sensor/cloud":
+            raw = body.get("points_b64")
+            if raw:
+                try:
+                    pts = np.frombuffer(base64.b64decode(raw), dtype="<f4").reshape(-1, 3)
+                except Exception:
+                    return self._send_json({"ok": False, "error": "points_b64 不是 float32 N×3"}, 400)
+            else:
+                pts = body.get("points")
+            try:
+                seq = rt.update_cloud(pts, frame=str(body.get("frame", "base_link")),
+                                      source=str(body.get("source", "lidar")))
+            except (TypeError, ValueError) as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 400)
+            return self._send_json({"ok": True, "seq": seq, "count": int(len(pts))})
         if path == "/api/mapping/save":
             payload, code = rt.mapping.save(str(body.get("name", "mapped_map")))
             if payload.get("ok") and payload.get("saved_to"):

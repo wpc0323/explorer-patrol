@@ -28,6 +28,10 @@ import threading
 import time
 from typing import Tuple
 
+import numpy as np
+
+from .real_sensors import BASE_LINK_GROUND_Z, _rot_matrix
+
 
 def _wrap(a: float) -> float:
     return (a + math.pi) % (2.0 * math.pi) - math.pi
@@ -71,6 +75,9 @@ class RealQuadruped:
 
         self._pose_offset = bool(pose_offset)
         self._offset = (0.0, 0.0, 0.0)
+        self._base_ground_z = float(BASE_LINK_GROUND_Z)
+        self._z_offset = 0.0
+        self._full_raw = None        # (x, y, z, roll, pitch, yaw) raw SDK pose for cloud transform
         self._cmd = (0.0, 0.0, 0.0)
         self._cmd_stamp = 0.0
         self._pose = (0.0, 0.0, 0.0)
@@ -97,16 +104,27 @@ class RealQuadruped:
         ori = [float(v) for v in s.ori_body]   # roll, pitch, yaw (rad)
         vel = [float(v) for v in s.vel_body]
         raw_x, raw_y, raw_yaw = pos[0], pos[1], ori[2]
+        raw_z = float(pos[2]) if len(pos) >= 3 else 0.0
+        roll = float(ori[0]) if len(ori) > 0 else 0.0
+        pitch = float(ori[1]) if len(ori) > 1 else 0.0
         with self._lock:
             if init:
                 self._offset = (raw_x, raw_y, raw_yaw) if self._pose_offset else (0.0, 0.0, 0.0)
+                if self._pose_offset:
+                    # world z origin = the ground point below the robot at startup:
+                    # base_link ground is at z = BASE_LINK_GROUND_Z (-0.40 m)
+                    r0 = _rot_matrix(roll, pitch, 0.0)
+                    gv = r0 @ np.array([0.0, 0.0, self._base_ground_z])
+                    self._z_offset = raw_z + float(gv[2])
+                else:
+                    self._z_offset = 0.0
             ox, oy, oyaw = self._offset
             x, y, yaw = raw_x - ox, raw_y - oy, _wrap(raw_yaw - oyaw)
             c, sn = math.cos(yaw), math.sin(yaw)
             vx, vy = vel[0], vel[1]
             self._pose = (x, y, yaw)
-            if len(pos) >= 3:
-                self._pose_z = float(pos[2])
+            self._pose_z = raw_z - self._z_offset
+            self._full_raw = (raw_x, raw_y, raw_z, roll, pitch, raw_yaw)
             self._vel_world = (c * vx - sn * vy, sn * vx + c * vy)
             self._state_name = str(st.current_state)
             self._connected = True
@@ -235,6 +253,31 @@ class RealQuadruped:
     def pose_z(self) -> float:
         with self._lock:
             return self._pose_z
+
+    def cloud_to_world(self, points_base) -> np.ndarray:
+        """Transform base_link-frame 3D points to the map/world frame (N x 3 float32).
+
+        Uses the latest SDK pose: relative position (x, y), relative yaw, raw roll/pitch
+        (so slopes are transformed into a gravity-aligned map frame) and the calibrated
+        ground-z offset (startup ground point becomes z = 0).
+        """
+        pts = np.asarray(points_base, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[0] == 0:
+            return np.zeros((0, 3), dtype=np.float32)
+        with self._lock:
+            raw = self._full_raw
+            off = self._offset
+            zoff = self._z_offset
+        if raw is None:
+            return np.zeros((0, 3), dtype=np.float32)
+        rx, ry, rz, roll, pitch, yaw = raw
+        yaw_rel = _wrap(yaw - off[2])
+        rot = _rot_matrix(roll, pitch, yaw_rel)
+        pw = pts @ rot.T
+        pw[:, 0] += rx - off[0]
+        pw[:, 1] += ry - off[1]
+        pw[:, 2] += rz - zoff
+        return pw.astype(np.float32)
 
     def velocity_world(self) -> Tuple[float, float]:
         with self._lock:

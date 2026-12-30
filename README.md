@@ -33,6 +33,7 @@ DOBOT Explorer 四足机器人的**动态建图、标点导航与循环巡检**�
 | **手动建图（建图模式）**（按旧仓库 Gazebo 建图流程在本项目内重写） | ✅ 仿真 + 真机 | 顶栏「建图模式」：WASD/方向键（或屏幕方向按钮）手动遥控四足，Q/E 横移、空格急停；仿真用机器人顶部虚拟 360° 激光（181 线/6 m/8 Hz），真机用 MID-360 雷达 360 格扫描，按 log-odds 累积成占据栅格（空闲/障碍/未知，动态行人按透明忽略，机身足迹扫为空闲）；网页实时显示增量地图、轨迹与覆盖率；保存为 ROS 格式 `maps/<name>.pgm/.yaml` 后**立即热切换为当前地图**（无需重启，标定/导航直接可用），下次启动也可加 `--map maps/<name>.yaml` 载入 |
 | 历史资料：真狗探测脚本 | 🗂 仅作参考 | `scripts/probe/`：早期只读探测高层 SDK 位姿、DDS 深度与 MID-360 的脚本与记录；现已被 `run_real.py` + `real_sensor_bridge.py` 取代 |
 | **实机模式**（`scripts/run_real.py` + `patrol/real_backend.py`） | ✅ 已在真机验证 | 只使用官方本体 SDK `dobot_quad`（gRPC `192.168.5.2:50051`）：`get_state()` 读位姿、`velocity_sequence` 分块下发速度；**不使用**官方导航服务(50052)/官方地图/FAST-LIO。我们自己的网页、标定、A*、导航全部复用。`--read-only` 只读位姿；自动前往默认关闭（`--allow-goto` 才开，保存地图热切换后自动解锁）；实测标定后修复了网页遥控「只偏不走」（默认 `--speed 0.35 --speed-ratio 70`，0.8 s 分块，最小线速度 0.30，自动确保 WALK） |
+| 真机 3D 点云建图（`/api/sensor/cloud`） | ✅ 代码完成，待上机验证 | 雷达桥 `real_sensor_bridge.py` 除 360 格 2D 扫描外，还把点云按 8 cm 体素抽稀（含地面点，约 3 Hz、≤6000 点/帧）POST 到 `/api/sensor/cloud`；`run_real.py` 用 `RealQuadruped.cloud_to_world()`（x/y 相对位置、相对 yaw、原始 roll/pitch、开机地面 z 归零）转到世界系并累积到 `MappingSession.map3d`；建图模式网页切「3D 点云」实时可见，保存地图同时写 `maps/<name>.3d.npz`，热切换一起加载。真机 2D 地图/红点链路不变 |
 | 真机激光建图 + 红点 + 热切换 | ✅ 已在真机验证 | `scripts/real_sensor_bridge.py` 把 MID-360 自定义点云（`custom_msg/msg/LivoxPointcloud`）投影为 360 格扫描 → 自有 `MappingSession.integrate_scan()` 建图（真机实测 136 帧 18.7% → 33.2%、空闲 18.94 m²、914 障碍格）→ 保存后立即热切换；`ScanPerception` 只在已有地图的已知空闲区内部检测动态障碍红点（无图/未知区域不出红点，编号恒为 `1..N`） |
 
 ## 快速开始
@@ -190,6 +191,7 @@ source ~/robot_controller_release/ros2_packages/setup.bash
 | POST | `/api/teleop {vx,vy,wz}` | 建图模式手动遥控（0.6 s 看门狗；仅 mapping 模式允许；全零即停） |
 | POST | `/api/mapping/save {name}` / `clear` | 保存 `maps/<name>.pgm/.yaml` 并热切换为新地图（返回 `map_version / map_name`）/ 清空当前建图 |
 | POST | `/api/sensor/scan {ranges,angle_min,angle_increment,range_max}` | 真机雷达桥提交 360 格 2D 扫描（null=无回波），供真机建图与红点感知消费 |
+| POST/GET | `/api/sensor/cloud` | 真机雷达桥提交 3D 点云（`points_b64` = base_link 坐标系 float32 N×3 的 base64，或 `points` JSON 数组；`frame/source`）；GET 返回最近一帧的点数与序号。`run_real.py` 转世界系后喂给 `Map3D` |
 | POST | `/api/goto_point {x,y}` | 前往地图任意点 |
 | POST | `/api/goto_waypoint {name}` | 前往已标定点（点名或标签均可） |
 | POST | `/api/mission {names:[...], loop:bool}` | 提交巡检队列（按顺序逐点前往；`loop=true` 循环执行直到 `/api/stop`；点名为点名或标签，可重复） |
@@ -231,14 +233,14 @@ cd ~/explorer-patrol-linux/explorer-patrol
 说明：
 - `patrol/real_backend.py::RealQuadruped` 启动时把 SDK 初始 `pos_body/ori_body` 归零到我们地图原点；后台线程约 10 Hz 读 `get_state()`，把最新速度指令按 0.8 s 的 `velocity_sequence(..., stand_down_after=False)` 分块下发；运动前若状态不是 WALK 会先调用 `walk()`；RL 步态对很小的速度指令只做重心偏移不迈步，所以非零平移指令会被抬到下限 `min_linear=0.30 m/s`（保持方向）；默认 `speed_ratio=70`；命令超过 0.6 s 未更新就发零速度块原地站立；速度限幅 vx ±0.35 m/s、vy ±0.30 m/s、wz ±0.6 rad/s。
 - `Navigator(real_units=True)` 直接用物理单位（m/s、rad/s）下指令；`goto_enabled=False` 时所有「前往」请求直接拒绝并提示（因为当前加载的地图必须先和真实场地一致）。
-- 真机建图与红点已接入 MID-360 雷达：`scripts/real_sensor_bridge.py` 把 360 格 2D 扫描 POST 到 `/api/sensor/scan`，`run_real.py` 在建图模式下喂给 `MappingSession.integrate_scan()`，同时喂给 `ScanPerception` 检测红点；保存地图后自动热切换并重建感知器。**RealSense 深度相机（`/camera/camera2/image_depth`）尚未接入真机红点感知**，目前真机红点仅依赖激光扫描差分。
+- 真机建图与红点已接入 MID-360 雷达：`scripts/real_sensor_bridge.py` 把 360 格 2D 扫描 POST 到 `/api/sensor/scan`，`run_real.py` 在建图模式下喂给 `MappingSession.integrate_scan()`，同时喂给 `ScanPerception` 检测红点；保存地图后自动热切换并重建感知器。桥同时把 3D 点云（base_link 系，8 cm 体素抽稀，含地面）POST 到 `/api/sensor/cloud`，`run_real.py` 用 `RealQuadruped.cloud_to_world()`（含 roll/pitch 姿态与开机地面 z 归零）转换后喂给 `MappingSession.map3d`，保存时写 `maps/<name>.3d.npz`。**RealSense 深度相机（`/camera/camera2/image_depth`）尚未接入真机红点感知**，目前真机红点仅依赖激光扫描差分。
 - 真机模式只依赖 `numpy / PyYAML / grpcio / dobot_quad`，不会 import `mujoco / onnxruntime / scipy`（`gridmap` 在无 scipy 时自动用内置 Dijkstra 距离变换）。详细真机环境、启动命令、拔网线/WiFi 流程、速度标定与排障见 [`docs/HANDOVER.md`](docs/HANDOVER.md)。
 
 ## 自动测试
 
 ```bash
 python -m pytest -q tests
-# 80 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/路径圆角平滑/校验/无 scipy 距离变换回退、
+# 84 passed —— 覆盖：地图读写/坐标换算/膨胀/A*/临时禁行圆绕行/路径圆角平滑/校验/无 scipy 距离变换回退、
 # 标定会话（吸附/转角分类/撤销清空/保存格式与审计/锁定与重载/标签冲突）、
 # 手动建图（单帧扫图/动态障碍透明/多帧成图并保存重载/A* 可用/清空/保存校验）、
 # 真机传感器（雷达点云→2D扫描条带/安装TF/PointCloud2 解析/真实扫描建图保存/扫描红点跟踪消失）、
@@ -283,12 +285,13 @@ explorer-patrol/
 │  ├─ run_real.py          真机模式（本体 SDK + 雷达扫描，无 MuJoCo）
 │  ├─ real_sensor_bridge.py 真机雷达桥（ROS2 Livox 点云 → /api/sensor/scan，系统 python3）
 │  └─ probe/               早期真狗探测脚本、清单、结果模板
-└─ tests/                  80 个自动测试（仿真 / 假 SDK / 离线点云 / 3D 地形）
+└─ tests/                  84 个自动测试（仿真 / 假 SDK / 离线点云 / 3D 地形 / 真机 3D 点云）
 ```
 
 ## 已知限制与下一步
 
-- 3D 地形能力目前为仿真验证：真机尚未接入 3D 点云桥（`/api/sensor/cloud`）与 SDK 的 z/roll/pitch 标定，真机坡度/台阶阈值需按实机能力（Explorer 标称坡度 30~35°、越障约 16 cm）现场校核；仿真里穿越拱门已验证，实际爬坡/上台阶需实机验证。
+- 真机 3D 点云建图链路（桥 `/api/sensor/cloud` → `run_real.py` → `Map3D` → `.3d.npz`）代码已就绪并做了假 SDK / 接口单测，但**尚未在真机上实测**；上机后需核对点云方向、高度 z 参考面与 2D 地图是否对齐（可调 `RealQuadruped` 的 roll/pitch 约定与 `BASE_LINK_GROUND_Z`）。真机 2.5D 地形规划（坡度/台阶/净高约束）目前只在仿真验证；实机上下斜坡不需要特殊控制代码，机械狗直接前进即可，真机模式下也已关闭仿真用的坡度减速逻辑。
+- 真机坡度/台阶阈值需按实机能力（Explorer 标称坡度 30~35°、越障约 16 cm）现场校核；仿真里穿越拱门已验证，实际爬坡/上台阶需实机验证。
 - 真机定位目前只来自本体 SDK 里程计（`pos_body/ori_body`），没有扫描匹配 / 回环检测，长时间行走会漂移；建图范围固定 8 m×8 m（160×160 @0.05 m），不支持在已有地图上增量延伸。
 - 真机红点只依赖 MID-360 二维扫描与地图差分，缺少高度与语义信息；RealSense 435i 深度相机（`/camera/camera2/image_depth`）尚未接入；低矮、透明、严重遮挡物体的检出能力有限。
 - 真机未启用影子 rollout 防护（`guard=None`），安全依靠只读默认、`goto` 默认关闭、速度限幅、0.6 s 看门狗、0.8 s 分块与物理遥控器急停；`velocity_sequence` 为阻塞调用，紧急停止需用物理遥控器。

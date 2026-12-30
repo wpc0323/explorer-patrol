@@ -138,6 +138,7 @@ def main() -> int:
 
     tracks: list = []
     last_scan_seq = 0
+    last_cloud_seq = 0
     last_map_version = runtime.map_version
     dt = 0.05
     last_pub = -1e9
@@ -176,6 +177,17 @@ def main() -> int:
                         tracks = []
             else:
                 tracks = []
+            # 3D point cloud from the bridge (base_link frame) -> world frame -> Map3D
+            cloud = runtime.latest_cloud(max_age_s=0.8)
+            if cloud is not None and cloud["seq"] != last_cloud_seq:
+                last_cloud_seq = cloud["seq"]
+                if runtime.active_mode == "mapping":
+                    try:
+                        pts_w = robot.cloud_to_world(cloud["points"])
+                        if pts_w.shape[0]:
+                            mapping.map3d.integrate(pts_w)
+                    except Exception as exc:
+                        print("[real] cloud integrate error:", exc, flush=True)
             if time.perf_counter() - last_pub >= dt - 1e-3:
                 runtime.publish(robot, tracks, fov_source.fov(robot))
                 last_pub = time.perf_counter()

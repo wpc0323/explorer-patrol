@@ -679,7 +679,7 @@ class Navigator:
                     v = max(0.22, self.speed * 0.7)
             att = 0.35 + 0.65 * max(0.0, math.cos(err))
             terrain_slow = 1.0
-            if self.map3d is not None:
+            if self.map3d is not None and not self.real_units:
                 try:
                     z0 = float(self.map3d.ground_z_at(pose[0], pose[1]))
                     z1 = float(self.map3d.ground_z_at(lx, ly))

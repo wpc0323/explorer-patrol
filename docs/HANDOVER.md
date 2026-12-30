@@ -33,10 +33,10 @@
 | 动态避障 + 影子 rollout 安全防护（仿真） | ✅ | 近距硬停 0.78 m；禁行圆 A* 绕行；五级降级防护；真机主要靠距离/速度限幅与看门狗 |
 | 真机本体后端 + 网页遥控 | ✅ 已在真机验证 | 位姿读取、分块速度、看门狗、只读模式、WALK 自动切换、最小线速度抬升；**「只偏不走」已修** |
 | 真机激光雷达 ROS2 桥 | ✅ 已在真机验证 | 自定义消息 `custom_msg/msg/LivoxPointcloud` → 360 格 2D 扫描 → HTTP 注入 |
-| 3D 点云 / 高度图 / z·yaw 标定（仿真先行） | ✅ 仿真完成 | 网页「3D 点云」视图（Three.js 离线）、`/api/map3d`、建图时累积 3D 点云并存 `maps/<name>.3d.npz`、标定表格 z/yaw 可编辑 + 「采当前位姿」；真机 3D 点云桥尚未接入 |
+| 3D 点云 / 高度图 / z·yaw 标定 | ✅ 仿真 + 真机代码（待现场验证） | 网页「3D 点云」视图（Three.js 离线）、`/api/map3d`、建图时累积 3D 点云并存 `maps/<name>.3d.npz`、标定表格 z/yaw 可编辑 + 「采当前位姿」；真机桥把 MID-360 点云降采样后 POST `/api/sensor/cloud`，`run_real.py` 用 `cloud_to_world` 变到世界系后喂 `mapping.map3d` |
 | 导航平滑（仿真 + 真机后端） | ✅ 已实现 | 路径 Chaikin 圆角 + 连续曲率转向（大角度才原地转）；真机后端块内多段平滑速度序列 |
-| 3D 地形场景（坡道/台阶/拱门）+ 2.5D 地形感知规划（仿真） | ✅ 仿真完成 | `python scripts/run_server.py --scene terrain`；`Map3D` 高度/坡度/台阶/净高分类 + 坡度/台阶/净高约束 A* + 3D 路径 `path3d`（z）+ 坡道减速；仿真真狗沿规划穿过拱门已实测 |
-| 自动测试 | ✅ 80 passed | 无需真机；真机后端用假 SDK 注入测试 |
+| 3D 地形场景（坡道/台阶/拱门）+ 2.5D 地形感知规划（仿真） | ✅ 仿真完成 | `python scripts/run_server.py --scene terrain`；`Map3D` 高度/坡度/台阶/净高分类 + 坡度/台阶/净高约束 A* + 3D 路径 `path3d`（z）+ 坡道减速（仅仿真）；仿真真狗沿规划穿过拱门已实测；**真机上下斜坡不需特殊控制，直接前进即可**（仿真坡度减速已用 `not real_units` 屏蔽真机） |
+| 自动测试 | ✅ 84 passed | 无需真机；真机后端用假 SDK 注入测试 |
 | RealSense 深度相机接入真机红点 | ⏳ 未做 | ROS2 话题 `/camera/camera2/image_depth` 存在，暂未使用 |
 | 真机位姿纠偏 / 回环 / SLAM | ⏳ 未做 | 目前完全用 SDK `pos_body/ori_body`，长时间行走会漂移 |
 
@@ -95,7 +95,7 @@ python scripts/run_server.py --map maps/xxx.yaml --waypoints maps/real_waypoints
 
 ```powershell
 python -m pytest -q tests
-# 期望：80 passed
+# 期望：84 passed
 ```
 
 - `tests/conftest.py` 是 `session` 级共享同一个仿真 `robot`，节省内存；**不要**并发开多个 MuJoCo 仿真或同时跑多份 pytest。
@@ -161,7 +161,7 @@ sleep 2
 pgrep -af "run_real.py|real_sensor_bridge.py"
 ss -ltnp | grep 8765
 tail -n 5 ~/run_real.log
-tail -n 3 ~/bridge.log        # 每 2 秒打印 frames / posted / errors / last_xyz / valid_bins
+tail -n 3 ~/bridge.log        # 每 2 秒打印 frames/posted/errors/last_xyz/valid_bins 与 cloud_posts/cloud_pts/cloud_errors
 ```
 
 - Windows 浏览器打开 `http://192.168.1.20:8765/`。
@@ -174,7 +174,8 @@ nohup ~/wrc_sdk/venv/bin/python3 scripts/run_real.py --no-browser \
       --speed 0.35 --speed-ratio 70 > ~/run_real.log 2>&1 &
 ```
 
-- 桥先验证可加 `--dry-run` 只打印统计不发 HTTP：正常应看到约 `xyz≈16194`、`valid≈270/360`、距离约 `0.17~7.8 m`、中位 `1.6 m`。
+- 桥先验证可加 `--dry-run` 只打印统计不发 HTTP：正常应看到约 `xyz≈16194`、`valid≈270/360`、距离约 `0.17~7.8 m`、中位 `1.6 m`；新版还会打印 `cloud_pts≈数百~6000`。
+- 真机 3D 点云链路：桥默认每 0.35 s 把体素抽稀后的 3D 点云（含地面，−0.05~1.6 m，≤6000 点）POST 到 `/api/sensor/cloud`（`--no-cloud` 可关；`--cloud-url` 默认由 `--url` 推导）。只在网页处于「建图模式」时 `run_real.py` 才把点云经 `robot.cloud_to_world()` 变到世界系并 `mapping.map3d.integrate()`，保存地图时同时写 `maps/<name>.3d.npz`；热切换会同步加载 `.3d.npz` 并让导航空图绑定 `map3d`。现场核对项：网页建图模式切「3D 点云」应看到狗周围点云；点云方向/高度与 2D 墙对齐（若方向反或高度不对，核对 SDK `ori_body` 的 roll/pitch 约定与 `BASE_LINK_GROUND_Z=-0.40`）；`/api/sensor/cloud` GET 返回 `has_cloud:true,count>0`。
 - 停止：`pkill -INT -f scripts/run_real.py`（温和，让它收尾停狗）、`pkill -f real_sensor_bridge.py`；带 `-INT` 没停掉再 `pkill -f`。
 
 ### 3.3 首次真机全流程（建图 → 热切换 → 标定 → 巡检）
@@ -279,7 +280,7 @@ explorer-patrol/
 │  ├─ make_demo_map.py          # 生成 maps/demo_map.*
 │  ├─ make_terrain_map.py       # 生成 3D 地形演示地图 maps/demo_terrain.*（坡道/台阶/拱门）
 │  └─ probe/                    # 早期真机探测脚本与记录（历史资料，可不改）
-└─ tests/                       # 80 个 pytest（仿真/假 SDK/离线数据/3D 地形）
+└─ tests/                       # 84 个 pytest（仿真/假 SDK/离线数据/3D 地形/真机点云链路）
 ```
 
 ### 建议阅读顺序（半天上手）
@@ -315,6 +316,7 @@ explorer-patrol/
   - 静态 TF `base_link→laser_link`：`x=0.08418, y=0.0005, z=0.17608, roll=-0.34906585, pitch=0, yaw=-1.57079633`。
   - 高度带：离地 **0.20~1.4 m**（`BASE_LINK_GROUND_Z=-0.40`）；下限别再降到 0.06，会漏地面回波。
   - 360 格（1°）每格最近距离（`min_range=0.15, range_max=8.0`），无回波 NaN（JSON `null`）；最小间隔 `0.12 s`；`POST /api/sensor/scan`。
+  - 3D 点云（同一路点云，底座系）：`lidar_points_to_base()` → `base_points_to_scan()` 与 `base_points_to_cloud()`（`range_max=6.0, min_height=-0.05, max_height=1.6, ground_z=-0.40, voxel=0.08, max_points=6000`，质心体素抽稀）；桥 `POST /api/sensor/cloud`：`{"points_b64": base64("<f4" N×3), "count", "frame":"base_link", "source":"livox_mid360"}`；服务端 `PatrolRuntime.update_cloud()` 存 0.8 s 新鲜点云，`latest_cloud()` 给 `run_real.py`；`RealQuadruped.cloud_to_world(points_base)` 按当前位姿（roll/pitch 取 `ori_body`，yaw 去初始偏移，z 用 `ground_z` 修正到地面）转到世界系；`mapping.map3d.integrate(pts_w)`（0.08 m 体素，≤80000 体素）。
 
 ### 5.3 动态障碍红点（`perception.py` / `real_sensors.py`）
 
@@ -345,7 +347,8 @@ explorer-patrol/
 
 - 请求—执行分离：HTTP 线程只写 `_pending` + `revision`，主循环 `update()` 消费；`/api/stop` 下一拍生效。
 - 规划：`OccupancyMap.astar(start, goal, radius=0.15, extra=0.02, avoid=[(x,y,r)])`，8 邻域不切角、视线压缩、最多 200000 扩展；`extra>0` 失败会退 `extra=0` 重试。
-- 纯追踪：前视 `0.45 m`、进度单调；`|err|>0.45 rad` 原地转向；否则 `vx = v·max(0.55, cos(err))`，距目标 `<0.7 m` 减速；`|err|>0.16 rad` 叠加转向；到达半径 `0.22 m`；单段超时 `150 s`；净距 `< radius×0.75` 重规划最多 4 次。
+- 纯追踪（平滑版）：前视 `min(0.75, 0.45+0.45·min(speed,0.5))`、进度单调；`|err|>0.95 rad` 才原地转向，否则 `vx = v·(0.35+0.65·max(0,cos(err)))`、`wz = clamp(1.8·err, ±max(steer_cmd, turn_cmd·0.75))`（`|err|<0.02` 归零）；距目标 `<0.7 m` 减速；到达半径 `0.22 m`；单段超时 `150 s`；净距 `< radius×0.75` 重规划最多 4 次。规划路径经 `OccupancyMap.smooth_path()`（Chaikin 圆角 + free_mask 校验 + 弧长重采样，避障路径不平滑）。
+- 2.5D 地形规划（`Navigator(map3d=...)`，仿真 terrain 场景启用）：`Map3D.to_occupancy(max_slope_deg=30, max_step_m=0.16, min_ceiling_m=0.55)` 得到「平地/坡道/台阶可通行、障碍/陡坡/低净空阻挡」的地形栅格；`plan()` 先在地形图 A*，失败回退 2D 图；`snapshot()` 输出 `path3d`（每点 `[x,y,z]`）与 `terrain` 统计。坡度减速（`terrain_slow`）**仅仿真**（`not real_units`），真机直接前进即可上下坡。真机 `run_real.py` 的 `Navigator` 不强制绑定 `map3d`（2D 规划为准）。
 - 速度单位：仿真 `real_units=False` 用校准 `speed_to_cmd(v)=(v+0.13)/0.92`（上限 0.62），`TURN_CMD=0.60`、`STEER_CMD=0.40`；真机 `real_units=True` 直接物理量（`run_real.py` 传 `--turn-cmd 0.4 --steer-cmd 0.3`）。换模型/策略要重标仿真常量。
 - 动态障碍：最近 `< hard_stop_dist=0.78 m` 停车等待；障碍到剩余路径 `< path_block_dist=0.72 m` 时以每障碍 `detour_circle_r=0.78 m` 画禁行圆重规划（位置签名变化或 `0.7 s` 重规划）；绕不了停车等待；障碍离开恢复直达路径。
 - 巡检队列：`/api/mission {names, loop}`；状态字段 `mission.{index,total,cycles,completed_legs,names,targets}`；到达末点 `loop=true` → `index=0, cycles+=1` 继续；`stop` 清空队列与循环。
@@ -373,6 +376,8 @@ explorer-patrol/
 - 有新鲜指令且运动使能 → `_ensure_walk()`（非 WALK 时 `walk(show_progress=False)`，2 s 节流）→ `_send_chunk()`：`velocity_sequence([(vx,vy,wz,0.8)], gait="walk", speed_ratio=70, stand_down_after=False, show_progress=False)`；
 - 从运动转停 → 补发 0.2 s 零速度块；静止 → 每 0.08 s 轮询；
 - `_shape_linear`：非零但 `hypot(vx,vy) < 0.30` 按方向等比抬到 0.30（再限幅）；
+- 平滑过渡：`_send_chunk()` 在前后都在运动且 `dur≥0.25 s` 时生成多段 smoothstep 过渡序列（`substep_s≈0.1, ramp_frac=0.4`），否则单段；
+- `pose_z()`：`raw_z - z_offset`（`z_offset = raw_z + (R0@[0,0,BASE_LINK_GROUND_Z])[2]`，平地即初始 `raw_z-0.40`，初始≈0.40）；`cloud_to_world(points_base)` 用 `yaw-off[2]` 与 roll/pitch 旋转到世界系，z 同样减 `z_offset`；
 - 异常打印节流 2 s 一次；`close()` 关线程与服务。
 
 ### 5.9 HTTP 接口速查（`patrol/server.py`）
@@ -387,6 +392,8 @@ explorer-patrol/
 | POST | `/api/mode {mode}` | `nav` / `annotate` / `mapping`（离开 mapping 清遥控） |
 | POST | `/api/teleop {vx,vy,wz}` | 仅 `mapping` 模式有效；0.6 s 无心跳自动停 |
 | POST | `/api/sensor/scan` | 雷达桥注入 360 格扫描（`ranges`、`angle_min`、`angle_increment`、`range_max`） |
+| GET/POST | `/api/sensor/cloud` | 真机 3D 点云：GET 返回 `{ok,has_cloud,seq,count}`（5 s 新鲜）；POST 接收 `points_b64`（base64 `<f4` N×3，≤20000 点）或 `points` 列表，返回 `{ok,seq,count}` |
+| GET | `/api/map3d` | 当前 3D 点云/高度图/坡度/分类载荷（`cloud_b64`/`height_b64`/`slope_b64`/`class_b64`/`clearance_b64`，`map_version`/`map_name`） |
 | POST | `/api/mapping/save {name}` / `clear` | 保存 + 热切换（返回 `map_version/map_name/saved_to`）/ 清空建图 |
 | POST | `/api/annotate/add {x,y}`、`set_label {name,label}`、`undo`、`clear`、`save`、`reload` | 标定操作（错误返回 400/409 + 完整草稿） |
 | POST | `/api/goto_point {x,y}`、`goto_waypoint {name}`、`mission {names,loop}`、`stop` | 导航与巡检 |
@@ -448,7 +455,7 @@ explorer-patrol/
 ## 8. 测试与验证现状
 
 ```bash
-python -m pytest -q tests        # 80 passed
+python -m pytest -q tests        # 84 passed
 ```
 
 测试分布（改哪块先跑对应文件）：
@@ -462,10 +469,11 @@ python -m pytest -q tests        # 80 passed
 | `tests/test_safety.py` | 影子防护放行/降级/停车/事件计数/候选去重 |
 | `tests/test_perception.py` | 深度射线检测、多目标/ID 保持/遮挡/离开淡出、编号连续、FOV |
 | `tests/test_real_sensors.py` | 点云→扫描、TF、高度带、PointCloud2/Livox 解析 mm→m、真机扫描建图、红点地图差分/无图不报/编号 |
-| `tests/test_real_backend.py` | 假 SDK：位姿归零、限幅、只读不发指令、看门狗、参数、min_linear 抬升、WALK 调用、close |
+| `tests/test_real_backend.py` | 假 SDK：位姿归零、限幅、只读不发指令、看门狗、参数、min_linear 抬升、WALK 调用、平滑序列、`cloud_to_world`（平地/俯仰）、close |
+| `tests/test_real_cloud.py` | 真机 3D 点云：`voxel_downsample`/`base_points_to_cloud`、base TF 高度带、`/api/sensor/cloud` GET/POST（b64 与列表、过期、非法拒绝） |
 | `tests/test_server.py` | 所有 HTTP 接口、teleop 过期、mission、扫描、标定、保存热切换与导航解锁、scan 过期与地图热切换 |
 
-自动测试全部不依赖真机。真机侧已做过的验证：只读位姿与页面、直连 SDK 速度标定、雷达桥 `--dry-run` 与真实建图（18.7% → 33.2%，空闲 18.94 m²，914 障碍格）、保存热切换、网页遥控行走、保存后标定/导航可用。
+自动测试全部不依赖真机。真机侧已做过的验证：只读位姿与页面、直连 SDK 速度标定、雷达桥 `--dry-run` 与真实建图（18.7% → 33.2%，空闲 18.94 m²，914 障碍格）、保存热切换、网页遥控行走、保存后标定/导航可用。**待现场验证（本轮新增）**：真机桥 `/api/sensor/cloud` 推送、3D 点云在网页 3D 视图可见且方向/高度与 2D 图对齐、建图保存生成 `.3d.npz`、真机 `cloud_to_world` 的 roll/pitch 约定与 `BASE_LINK_GROUND_Z` 参考面。
 
 ---
 
@@ -482,6 +490,8 @@ python -m pytest -q tests        # 80 passed
 7. **仿真速度常量按当前 ONNX 策略标定**；换模型/策略需重新实测 `navigator.py` 顶部常量与 `real_backend.py` 的 `min_linear/speed_ratio/chunk_s`。
 8. **真机 `velocity_sequence` 阻塞**：每个 0.8 s 分块执行期间位姿轮询暂停、停止指令也要等当前块结束（紧急停用物理遥控器）。
 9. 网页与地图**没有访问控制**；`maps/` 中真机保存的图不要提交到仓库（避免污染 demo）。
+10. **真机 3D 点云刚接入、尚未上机实测**：`cloud_to_world` 的 roll/pitch 旋转方向、`ori_body` 字段顺序与 `BASE_LINK_GROUND_Z=-0.40` 参考面需现场核对；当前每帧 0.08 m 体素抽稀≤6000 点、0.35 s 间隔，真机建图模式下 CPU 占用需观察。
+11. **真机上下斜坡直接前进即可**，不需要额外斜坡控制代码；仿真的 `terrain_slow` 坡度减速只作用于 `not real_units`，不要误改成真机生效。
 
 **建议的下一步（按优先级）**
 

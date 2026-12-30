@@ -1,3 +1,4 @@
+import math
 import sys
 import time
 import types
@@ -17,6 +18,8 @@ class FakeClient:
     instances = []
     raw_pose = [1.0, 2.0, 0.5]
     raw_vel = [0.2, 0.0, 0.0]
+    raw_z = 0.31
+    raw_ori = None
     state_override = None
 
     def __init__(self, addr):
@@ -36,7 +39,8 @@ class FakeClient:
 
     def get_state(self):
         x, y, yaw = type(self).raw_pose
-        return FakeState([x, y, 0.31], [0.0, 0.0, yaw], list(type(self).raw_vel),
+        ori = list(type(self).raw_ori) if type(self).raw_ori is not None else [0.0, 0.0, yaw]
+        return FakeState([x, y, type(self).raw_z], ori, list(type(self).raw_vel),
                          state=type(self).state_override or "WALK")
 
     def velocity_sequence(self, seq, gait="walk", speed_ratio=None, stand_down_after=True, show_progress=True):
@@ -53,6 +57,8 @@ def fake_sdk(monkeypatch):
     FakeClient.instances = []
     FakeClient.raw_pose = [1.0, 2.0, 0.5]
     FakeClient.raw_vel = [0.2, 0.0, 0.0]
+    FakeClient.raw_z = 0.31
+    FakeClient.raw_ori = None
     FakeClient.state_override = None
     mod = types.ModuleType("dobot_quad")
     mod.RobotClient = FakeClient
@@ -151,5 +157,44 @@ def test_real_backend_smooth_multi_segment_chunks(fake_sdk):
         assert seq[-1][0] == pytest.approx(0.35, abs=1e-6)
         assert seq[-1][2] == pytest.approx(0.5, abs=1e-6)
         assert all(abs(s[0]) >= 0.30 - 1e-6 for s in seq)
+    finally:
+        r.close()
+
+
+def test_real_cloud_to_world_flat_and_pitched_attitude(fake_sdk):
+    from patrol.real_backend import RealQuadruped
+
+    r = RealQuadruped("robot:50051", speed_ratio=70, chunk_s=0.4, motion_enabled=False)
+    try:
+        # flat: ground point in base_link is z=-0.40 -> world ground z = 0 at startup
+        p = r.cloud_to_world([[0.0, 0.0, -0.40], [1.0, 0.0, -0.40]])
+        assert p.shape == (2, 3)
+        assert p[0, 0] == pytest.approx(0.0, abs=1e-4)
+        assert p[0, 1] == pytest.approx(0.0, abs=1e-4)
+        assert p[0, 2] == pytest.approx(0.0, abs=1e-4)
+        assert p[1, 0] == pytest.approx(1.0, abs=1e-4)
+        assert p[1, 2] == pytest.approx(0.0, abs=1e-4)
+
+        # move 0.5 m in x without changing yaw: world x shifts, z stays 0
+        fake_sdk.raw_pose = [1.5, 2.0, 0.5]
+        time.sleep(0.2)
+        p = r.cloud_to_world([[0.0, 0.0, -0.40]])
+        assert p[0, 0] == pytest.approx(0.5, abs=0.02)
+        assert p[0, 1] == pytest.approx(0.0, abs=0.02)
+        assert p[0, 2] == pytest.approx(0.0, abs=0.02)
+
+        # pitched body (+0.2 rad) on a ramp: ground point transforms with roll/pitch and z rises
+        fake_sdk.raw_z = 0.60
+        fake_sdk.raw_ori = [0.0, 0.2, 0.5]
+        time.sleep(0.2)
+        p = r.cloud_to_world([[0.0, 0.0, -0.40]])
+        # expected z = raw_z + (-0.40 * cos(0.2)) - z_offset(=0.31 - 0.40)
+        exp_z = 0.60 - 0.40 * math.cos(0.2) + 0.09
+        exp_x = 0.5 - 0.40 * math.sin(0.2)
+        assert p[0, 2] == pytest.approx(exp_z, abs=0.03)
+        assert p[0, 0] == pytest.approx(exp_x, abs=0.03)
+        assert p[0, 1] == pytest.approx(0.0, abs=0.03)
+        # pose_z reflects altitude above the startup ground
+        assert r.pose_z() == pytest.approx(0.69, abs=0.02)
     finally:
         r.close()
